@@ -20,6 +20,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Install build & Vulkan dependencies
         run: |
@@ -48,11 +50,17 @@ jobs:
       - name: Assemble Linux ARM64 Vulkan release archive
         run: |
           PKG="ReplicantDragoon-Linux-ARM64-Vulkan"
-          mkdir -p "dist/${PKG}/bin" "dist/${PKG}/tools/pdo-usa"
+          mkdir -p "dist/${PKG}/bin" "dist/${PKG}/tools/pdo-usa" "dist/${PKG}/platform"
           cp build/recomp-runtime-arm64/dragoon_vk_probe build/recomp-runtime-arm64/recomp_runtime_test "dist/${PKG}/bin/"
           cp build_game.sh run_game.sh LICENSE NOTICE README.md "dist/${PKG}/"
           cp tools/build_game.py tools/extract_iso.py tools/run_game.py tools/xbe_info.py "dist/${PKG}/tools/"
           cp tools/pdo-usa/* "dist/${PKG}/tools/pdo-usa/"
+          cp -R recomp-runtime "dist/${PKG}/recomp-runtime"
+          cp -R xbe "dist/${PKG}/xbe"
+          cp -R platform/linux "dist/${PKG}/platform/linux"
+          cp -R tools/xboxrecomp "dist/${PKG}/tools/xboxrecomp"
+          rm -rf "dist/${PKG}/tools/xboxrecomp/.git"
+          find "dist/${PKG}" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
 

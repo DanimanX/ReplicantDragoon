@@ -33,6 +33,19 @@ foreach ($t in @("build_game.py", "extract_iso.py", "run_game.py", "xbe_info.py"
 }
 Copy-Item (Join-Path $Root "tools\pdo-usa\*") (Join-Path $OutDir "tools\pdo-usa\")
 
+# Bundle ROM-free BYOD build sources so end-users can run build_game.bat <disc.iso> standalone
+Copy-Item -Recurse (Join-Path $Root "recomp-runtime") (Join-Path $OutDir "recomp-runtime")
+Copy-Item -Recurse (Join-Path $Root "xbe") (Join-Path $OutDir "xbe")
+New-Item -ItemType Directory -Force -Path (Join-Path $OutDir "platform") | Out-Null
+Copy-Item -Recurse (Join-Path $Root "platform\linux") (Join-Path $OutDir "platform\linux")
+$LifterSrc = Join-Path $Root "tools\xboxrecomp"
+if (Test-Path $LifterSrc) {
+    Copy-Item -Recurse $LifterSrc (Join-Path $OutDir "tools\xboxrecomp")
+    $LifterGit = Join-Path $OutDir "tools\xboxrecomp\.git"
+    if (Test-Path $LifterGit) { Remove-Item -Recurse -Force $LifterGit }
+}
+Get-ChildItem -Path $OutDir -Directory -Recurse -Filter "__pycache__" | Remove-Item -Recurse -Force
+
 $ZipPath = Join-Path $Root "dist\$PkgName.zip"
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 Compress-Archive -Path $OutDir -DestinationPath $ZipPath
