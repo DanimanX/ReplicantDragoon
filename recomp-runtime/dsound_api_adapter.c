@@ -42,6 +42,7 @@ enum {
     DS_SET_I3DL2_LISTENER = 0x002c44fdu,
     DS_CREATE_SOUND_BUFFER = 0x002c4833u,
     BUF_RELEASE = 0x002c12c4u,
+    BUF_ADDREF = 0x002c12aeu,
     BUF_SET_VOLUME = 0x002c24beu,
     BUF_SET_MIX_BIN_VOLUMES = 0x002c2566u,
     BUF_SET_DISTANCE = 0x002c388fu,
@@ -128,6 +129,7 @@ enum {
 
 typedef struct Buffer {
     int used;
+    uint32_t refcount;
     uint32_t data, source_size, format, owned_data;
     uint32_t channels, bits;
     int32_t volume, headroom;
@@ -822,6 +824,7 @@ static void create_sound_buffer(void)
     identity[slot] = ++identities;
     *buffer = (Buffer){
         .used = 1,
+        .refcount = 1u,
         .format = *recomp_memory_u16(format),
         .channels = *recomp_memory_u16(format + 2u),
         .bits = *recomp_memory_u16(format + 14u),
@@ -846,8 +849,14 @@ static void create_sound_buffer(void)
         return;
     }
     buffer->base_hz = buffer->samples_per_second;
+#ifdef RECOMP_PDO_USA_BINDINGS
+    /* HRTF_BANK/HRTF_MAP addresses are DOA3-specific; render 3D voices through
+       the standard stereo mixer to avoid out-of-bounds table reads. */
+    buffer->is3d = 0;
+#else
     buffer->is3d = (*recomp_memory_u32(desc + 4u) & 0x10u) && buffer->channels == 1u &&
         (buffer->format == 0x69u || buffer->bits == 16u);
+#endif
     update_3d(buffer);
     buffer->hrtf.rendered = buffer->hrtf.filter;
     if (tracing()) fprintf(stderr, "recomp audio: create slot=%u tag=%x channels=%u bits=%u rate=%u bytes=%u flags=0x%x\n",
@@ -875,14 +884,35 @@ static void create_sound_buffer(void)
 
 static void buffer_release(void)
 {
-    Buffer *buffer = buffer_at(kernel_arg(1u));
+    uint32_t handle = kernel_arg(1u);
+    uint32_t slot = (handle - BUFFER_HANDLE_BASE) / BUFFER_HANDLE_STRIDE;
+    if (handle < BUFFER_HANDLE_BASE ||
+        (handle - BUFFER_HANDLE_BASE) % BUFFER_HANDLE_STRIDE != 0u ||
+        slot >= BUFFER_COUNT || !buffers[slot].used) {
+        kernel_return(1u, 0u);
+        return;
+    }
+    Buffer *buffer = &buffers[slot];
+    if (buffer->refcount > 1u) {
+        kernel_return(1u, --buffer->refcount);
+        return;
+    }
     recomp_audio_output_reset_voice((uint32_t)(buffer - buffers));
     if (buffer->owned_data) recomp_kernel_free_pool(buffer->owned_data);
     buffer->owned_data = 0u;
     buffer->pcm = NULL; /* host output reads only the storage it was given */
     buffer->used = 0;
+    buffer->refcount = 0u;
     kernel_return(1u, 0u);
 }
+
+#ifdef RECOMP_PDO_USA_BINDINGS
+static void buffer_addref(void)
+{
+    Buffer *buffer = buffer_at(kernel_arg(1u));
+    kernel_return(1u, ++buffer->refcount);
+}
+#endif
 
 static void buffer_set_data(void)
 {
@@ -1238,6 +1268,9 @@ SERIALIZED(mix_bins)
 #if defined(RECOMP_DOA3_JP_BINDINGS) || defined(RECOMP_PDO_USA_BINDINGS)
 SERIALIZED(buffer_set_headroom)
 #endif
+#ifdef RECOMP_PDO_USA_BINDINGS
+SERIALIZED(buffer_addref)
+#endif
 
 RecompFunction recomp_dsound_api_lookup_manual(uint32_t guest_address)
 {
@@ -1256,6 +1289,9 @@ RecompFunction recomp_dsound_api_lookup_manual(uint32_t guest_address)
     case DS_SET_I3DL2_LISTENER: return set_i3dl2_listener_locked;
     case DS_CREATE_SOUND_BUFFER: return create_sound_buffer_locked;
     case BUF_RELEASE: return buffer_release_locked;
+#ifdef RECOMP_PDO_USA_BINDINGS
+    case BUF_ADDREF: return buffer_addref_locked;
+#endif
     case BUF_SET_VOLUME: return buffer_set_volume_locked;
     case BUF_SET_MIX_BIN_VOLUMES: return mix_bin_volumes_locked;
     case BUF_SET_DISTANCE: return min_distance_locked;

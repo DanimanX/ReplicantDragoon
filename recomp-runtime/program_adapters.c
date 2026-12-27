@@ -102,23 +102,30 @@ static void bridge_rtl_enter_critical_section(void)
     recursion = *recomp_memory_u32(critical_section + 20u);
     lock_count = *recomp_memory_u32(critical_section + 16u);
 
-    if (owner != 0u && owner != recomp_kernel_current_thread_id()) {
-        fprintf(
-            stderr,
-            "recomp kernel: contended critical section 0x%08" PRIx32
-            " owner=0x%08" PRIx32 " thread=0x%08" PRIx32 "\n",
-            critical_section,
-            owner,
-            recomp_kernel_current_thread_id());
-        recomp_stop(2, "critical-section:0x%08" PRIx32, critical_section);
+    uint32_t self = recomp_kernel_current_thread_id();
+    unsigned yield_spins = 0u;
+    while (owner != 0u && owner != self) {
+        if (!recomp_kernel_yield() || ++yield_spins > 1000000u) {
+            fprintf(
+                stderr,
+                "recomp kernel: contended critical section 0x%08" PRIx32
+                " owner=0x%08" PRIx32 " thread=0x%08" PRIx32 "\n",
+                critical_section,
+                owner,
+                self);
+            recomp_stop(2, "critical-section:0x%08" PRIx32, critical_section);
+        }
+        owner = *recomp_memory_u32(critical_section + 24u);
     }
+    recursion = *recomp_memory_u32(critical_section + 20u);
+    lock_count = *recomp_memory_u32(critical_section + 16u);
 
     *recomp_memory_u32(critical_section + 4u) = 0u;
     *recomp_memory_u32(critical_section + 16u) =
-        owner == recomp_kernel_current_thread_id() ? lock_count + 1u : 0u;
+        owner == self ? lock_count + 1u : 0u;
     *recomp_memory_u32(critical_section + 20u) =
-        owner == recomp_kernel_current_thread_id() ? recursion + 1u : 1u;
-    *recomp_memory_u32(critical_section + 24u) = recomp_kernel_current_thread_id();
+        owner == self ? recursion + 1u : 1u;
+    *recomp_memory_u32(critical_section + 24u) = self;
     recomp_runtime.registers.esp = entry_esp + 8u;
     recomp_runtime.registers.eax = 0u;
 }

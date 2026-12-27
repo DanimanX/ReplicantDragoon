@@ -2666,7 +2666,12 @@ static void bridge_nt_flush_buffers_file(void)
 
 static void bridge_nt_close(void)
 {
-    kernel_return(1u, recomp_kernel_close_file(kernel_arg(1u), current_save_owner()));
+    uint32_t handle = kernel_arg(1u);
+    if (recomp_kernel_thread_close_handle(handle)) {
+        kernel_return(1u, 0x00000000u);
+        return;
+    }
+    kernel_return(1u, recomp_kernel_close_file(handle, current_save_owner()));
 }
 
 RecompFunction recomp_kernel_file(uint32_t ordinal)

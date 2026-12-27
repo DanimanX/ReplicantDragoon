@@ -171,7 +171,7 @@ static uint32_t draw_unmapped_formats[256];
    The presenter's input layout names fixed component offsets, so a second FVF
    with a different layout would be read at the wrong offsets; this makes that
    silent case visible in the run tally. */
-enum { DRAW_FVF_SLOTS = 8u };
+enum { DRAW_FVF_SLOTS = 32u };
 static uint32_t draw_fvf_seen[DRAW_FVF_SLOTS];
 static uint32_t draw_fvf_count[DRAW_FVF_SLOTS];
 static uint32_t draw_fvf_used;
@@ -509,26 +509,79 @@ static void report_decline(const char *reason)
     }
 }
 
-/* CPU span of a supported texture. Movie BGRA uses a row pitch; other
+/* CPU span of a supported texture. Linear surfaces use a row pitch; other
    uncompressed surfaces are Morton-ordered, and DXT blocks upload as-is. */
+static bool is_supported_linear_format(uint32_t fmt, uint32_t *bpp_out)
+{
+    switch (fmt) {
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8R8G8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_X8R8G8B8:
+        *bpp_out = 32u;
+        return true;
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A1R5G5B5:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_R5G6B5:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_X1R5G5B5:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A4R4G4B4:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8L8:
+        *bpp_out = 16u;
+        return true;
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_L8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_AL8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8:
+        *bpp_out = 8u;
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool is_supported_swizzled_uncompressed_format(uint32_t fmt, uint32_t *bpp_out)
+{
+    switch (fmt) {
+    case RECOMP_D3D_TEXTURE_FORMAT_A8R8G8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_X8R8G8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_A8B8G8R8:
+        *bpp_out = 32u;
+        return true;
+    case RECOMP_D3D_TEXTURE_FORMAT_A1R5G5B5:
+    case RECOMP_D3D_TEXTURE_FORMAT_X1R5G5B5:
+    case RECOMP_D3D_TEXTURE_FORMAT_A4R4G4B4:
+    case RECOMP_D3D_TEXTURE_FORMAT_R5G6B5:
+    case RECOMP_D3D_TEXTURE_FORMAT_A8L8:
+    case RECOMP_D3D_TEXTURE_FORMAT_V8U8:
+        *bpp_out = 16u;
+        return true;
+    case RECOMP_D3D_TEXTURE_FORMAT_L8:
+    case RECOMP_D3D_TEXTURE_FORMAT_AL8:
+    case RECOMP_D3D_TEXTURE_FORMAT_A8:
+        *bpp_out = 8u;
+        return true;
+    default:
+        return false;
+    }
+}
+
 static bool swizzled_byte_count(
     const RecompD3dTextureDesc *desc,
     uint32_t *out)
 {
-    if (desc->linear && desc->format_byte == 0x12u) {
-        uint64_t row_bytes = (uint64_t)desc->width * 4u;
+    uint32_t expected_bpp = 0u;
+    if (desc->width == 0u || desc->height == 0u || desc->depth) {
+        return false;
+    }
+    if (desc->linear) {
+        if (!is_supported_linear_format(desc->format_byte, &expected_bpp)) {
+            return false;
+        }
+        uint64_t row_bytes = (uint64_t)desc->width * (expected_bpp / 8u);
         uint64_t bytes;
-
-        if (desc->depth || desc->bits_per_pixel != 32u ||
-            desc->width == 0u || desc->height == 0u ||
-            desc->pitch < row_bytes) return false;
+        if (desc->bits_per_pixel != expected_bpp || desc->pitch < row_bytes) {
+            return false;
+        }
         bytes = (uint64_t)(desc->height - 1u) * desc->pitch + row_bytes;
         if (bytes > UINT32_MAX) return false;
         *out = (uint32_t)bytes;
         return true;
-    }
-    if (desc->linear || desc->width == 0u || desc->height == 0u) {
-        return false;
     }
     if (desc->format_byte == RECOMP_D3D_TEXTURE_FORMAT_P8) {
         uint64_t bytes = (uint64_t)desc->width * desc->height;
@@ -536,9 +589,10 @@ static bool swizzled_byte_count(
         *out = (uint32_t)bytes;
         return true;
     }
-    if (desc->format_byte == RECOMP_D3D_TEXTURE_FORMAT_A8R8G8B8 ||
-        desc->format_byte == RECOMP_D3D_TEXTURE_FORMAT_A8) {
-        *out = desc->width * desc->height * (desc->bits_per_pixel / 8u);
+    if (is_supported_swizzled_uncompressed_format(desc->format_byte, &expected_bpp)) {
+        uint64_t bytes = (uint64_t)desc->width * desc->height * (expected_bpp / 8u);
+        if (desc->bits_per_pixel != expected_bpp || bytes > UINT32_MAX) return false;
+        *out = (uint32_t)bytes;
         return true;
     }
     if (desc->format_byte != RECOMP_D3D_TEXTURE_FORMAT_DXT1 &&
@@ -2666,6 +2720,12 @@ static int doa3_beach_water(const RecompD3dVertexLayout *layout, const RecompD3d
 static bool attach_doa3_water(uint32_t device, const RecompD3dVertexLayout *layout,
     RecompD3dPresenterDrawCommand *draw)
 {
+#ifdef RECOMP_PDO_USA_BINDINGS
+    (void)device;
+    (void)layout;
+    (void)draw;
+    return false;
+#else
     static int allowed = -1;
     float sun[3] = {0.3f, 0.85f, 0.4f};
     float sun_color[3] = {1.0f, 0.95f, 0.85f};
@@ -2731,6 +2791,7 @@ static bool attach_doa3_water(uint32_t device, const RecompD3dVertexLayout *layo
     draw->blend.src_factor = RECOMP_D3D_BLEND_ONE;
     draw->blend.dst_factor = RECOMP_D3D_BLEND_INV_SRC_ALPHA;
     return false;
+#endif
 }
 
 /* D3D8 point lists, such as SNOW's falling snow, as quads

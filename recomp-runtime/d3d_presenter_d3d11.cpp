@@ -2380,8 +2380,28 @@ DXGI_FORMAT hostTextureFormat(uint32_t format_byte)
         return DXGI_FORMAT_BC2_UNORM;
     case RECOMP_D3D_TEXTURE_FORMAT_DXT5:
         return DXGI_FORMAT_BC3_UNORM;
+    case RECOMP_D3D_TEXTURE_FORMAT_L8:
+    case RECOMP_D3D_TEXTURE_FORMAT_AL8:
+    case RECOMP_D3D_TEXTURE_FORMAT_A1R5G5B5:
+    case RECOMP_D3D_TEXTURE_FORMAT_X1R5G5B5:
+    case RECOMP_D3D_TEXTURE_FORMAT_A4R4G4B4:
+    case RECOMP_D3D_TEXTURE_FORMAT_R5G6B5:
     case RECOMP_D3D_TEXTURE_FORMAT_A8R8G8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_X8R8G8B8:
     case RECOMP_D3D_TEXTURE_FORMAT_P8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A1R5G5B5:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_R5G6B5:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8R8G8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_L8:
+    case RECOMP_D3D_TEXTURE_FORMAT_A8L8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_AL8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_X1R5G5B5:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A4R4G4B4:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_X8R8G8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8L8:
+    case RECOMP_D3D_TEXTURE_FORMAT_V8U8:
+    case RECOMP_D3D_TEXTURE_FORMAT_A8B8G8R8:
         return DXGI_FORMAT_B8G8R8A8_UNORM;
     case RECOMP_D3D_TEXTURE_FORMAT_A8:
         return DXGI_FORMAT_A8_UNORM;
@@ -2390,10 +2410,171 @@ DXGI_FORMAT hostTextureFormat(uint32_t format_byte)
     }
 }
 
+bool isLinearTextureFormat(uint32_t format_byte)
+{
+    switch (format_byte) {
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A1R5G5B5:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_R5G6B5:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8R8G8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_L8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_AL8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_X1R5G5B5:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A4R4G4B4:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_X8R8G8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8L8:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool isSwizzledTextureFormat(uint32_t format_byte)
 {
-    return format_byte == RECOMP_D3D_TEXTURE_FORMAT_A8R8G8B8 ||
-        format_byte == RECOMP_D3D_TEXTURE_FORMAT_A8;
+    switch (format_byte) {
+    case RECOMP_D3D_TEXTURE_FORMAT_L8:
+    case RECOMP_D3D_TEXTURE_FORMAT_AL8:
+    case RECOMP_D3D_TEXTURE_FORMAT_A1R5G5B5:
+    case RECOMP_D3D_TEXTURE_FORMAT_X1R5G5B5:
+    case RECOMP_D3D_TEXTURE_FORMAT_A4R4G4B4:
+    case RECOMP_D3D_TEXTURE_FORMAT_R5G6B5:
+    case RECOMP_D3D_TEXTURE_FORMAT_A8R8G8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_X8R8G8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_A8:
+    case RECOMP_D3D_TEXTURE_FORMAT_A8L8:
+    case RECOMP_D3D_TEXTURE_FORMAT_V8U8:
+    case RECOMP_D3D_TEXTURE_FORMAT_A8B8G8R8:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void convertRowMajorToBgra8(uint32_t format_byte, const uint8_t *src, uint32_t texel_count, uint8_t *dst)
+{
+    switch (format_byte) {
+    case RECOMP_D3D_TEXTURE_FORMAT_A8R8G8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8R8G8B8:
+        std::memcpy(dst, src, static_cast<size_t>(texel_count) * 4u);
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_X8R8G8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_X8R8G8B8:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            dst[i * 4u + 0u] = src[i * 4u + 0u];
+            dst[i * 4u + 1u] = src[i * 4u + 1u];
+            dst[i * 4u + 2u] = src[i * 4u + 2u];
+            dst[i * 4u + 3u] = 0xffu;
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_A8B8G8R8:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            dst[i * 4u + 0u] = src[i * 4u + 2u];
+            dst[i * 4u + 1u] = src[i * 4u + 1u];
+            dst[i * 4u + 2u] = src[i * 4u + 0u];
+            dst[i * 4u + 3u] = src[i * 4u + 3u];
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_A4R4G4B4:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A4R4G4B4:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            const uint16_t v = static_cast<uint16_t>(src[i * 2u] | (src[i * 2u + 1u] << 8u));
+            dst[i * 4u + 0u] = static_cast<uint8_t>((v & 0x0fu) * 17u);
+            dst[i * 4u + 1u] = static_cast<uint8_t>(((v >> 4u) & 0x0fu) * 17u);
+            dst[i * 4u + 2u] = static_cast<uint8_t>(((v >> 8u) & 0x0fu) * 17u);
+            dst[i * 4u + 3u] = static_cast<uint8_t>(((v >> 12u) & 0x0fu) * 17u);
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_A1R5G5B5:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A1R5G5B5:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            const uint16_t v = static_cast<uint16_t>(src[i * 2u] | (src[i * 2u + 1u] << 8u));
+            dst[i * 4u + 0u] = static_cast<uint8_t>(((v & 0x1fu) * 255u + 15u) / 31u);
+            dst[i * 4u + 1u] = static_cast<uint8_t>((((v >> 5u) & 0x1fu) * 255u + 15u) / 31u);
+            dst[i * 4u + 2u] = static_cast<uint8_t>((((v >> 10u) & 0x1fu) * 255u + 15u) / 31u);
+            dst[i * 4u + 3u] = (v & 0x8000u) ? 0xffu : 0x00u;
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_X1R5G5B5:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_X1R5G5B5:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            const uint16_t v = static_cast<uint16_t>(src[i * 2u] | (src[i * 2u + 1u] << 8u));
+            dst[i * 4u + 0u] = static_cast<uint8_t>(((v & 0x1fu) * 255u + 15u) / 31u);
+            dst[i * 4u + 1u] = static_cast<uint8_t>((((v >> 5u) & 0x1fu) * 255u + 15u) / 31u);
+            dst[i * 4u + 2u] = static_cast<uint8_t>((((v >> 10u) & 0x1fu) * 255u + 15u) / 31u);
+            dst[i * 4u + 3u] = 0xffu;
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_R5G6B5:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_R5G6B5:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            const uint16_t v = static_cast<uint16_t>(src[i * 2u] | (src[i * 2u + 1u] << 8u));
+            dst[i * 4u + 0u] = static_cast<uint8_t>(((v & 0x1fu) * 255u + 15u) / 31u);
+            dst[i * 4u + 1u] = static_cast<uint8_t>((((v >> 5u) & 0x3fu) * 255u + 31u) / 63u);
+            dst[i * 4u + 2u] = static_cast<uint8_t>((((v >> 11u) & 0x1fu) * 255u + 15u) / 31u);
+            dst[i * 4u + 3u] = 0xffu;
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_L8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_L8:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            dst[i * 4u + 0u] = src[i];
+            dst[i * 4u + 1u] = src[i];
+            dst[i * 4u + 2u] = src[i];
+            dst[i * 4u + 3u] = 0xffu;
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_AL8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_AL8:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            dst[i * 4u + 0u] = src[i];
+            dst[i * 4u + 1u] = src[i];
+            dst[i * 4u + 2u] = src[i];
+            dst[i * 4u + 3u] = src[i];
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_A8L8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8L8:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            const uint8_t l = src[i * 2u];
+            const uint8_t a = src[i * 2u + 1u];
+            dst[i * 4u + 0u] = l;
+            dst[i * 4u + 1u] = l;
+            dst[i * 4u + 2u] = l;
+            dst[i * 4u + 3u] = a;
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            dst[i * 4u + 0u] = 0xffu;
+            dst[i * 4u + 1u] = 0xffu;
+            dst[i * 4u + 2u] = 0xffu;
+            dst[i * 4u + 3u] = src[i];
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_V8U8:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            const uint8_t u = static_cast<uint8_t>(src[i * 2u] + 128u);
+            const uint8_t v = static_cast<uint8_t>(src[i * 2u + 1u] + 128u);
+            dst[i * 4u + 0u] = 0xffu;
+            dst[i * 4u + 1u] = v;
+            dst[i * 4u + 2u] = u;
+            dst[i * 4u + 3u] = 0xffu;
+        }
+        break;
+    default:
+        std::memset(dst, 0xff, static_cast<size_t>(texel_count) * 4u);
+        break;
+    }
+}
+
+void unpackLinearTextureToBgra8(const RecompD3dTextureDesc &desc, const uint8_t *src, uint8_t *dst)
+{
+    for (uint32_t y = 0u; y < desc.height; ++y) {
+        convertRowMajorToBgra8(desc.format_byte,
+                               src + static_cast<size_t>(y) * desc.pitch,
+                               desc.width,
+                               dst + static_cast<size_t>(y) * desc.width * 4u);
+    }
 }
 
 /* Draw-time tally of the formats a draw actually sampled, keyed by format
@@ -2635,7 +2816,7 @@ ID3D11ShaderResourceView *lookupTexture(
 {
     const RecompD3dTextureDesc &desc = draw.texture;
     const bool palettized = desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_P8;
-    const bool linear_bgra = desc.format_byte == 0x12u;
+    const bool linear_tex = desc.linear && isLinearTextureFormat(desc.format_byte);
     const bool compressed = desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1 ||
         desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT3 || desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT5;
     const uint32_t levels = compressed && desc.mip_levels ? desc.mip_levels : 1u;
@@ -2666,17 +2847,19 @@ ID3D11ShaderResourceView *lookupTexture(
     if (RenderTargetEntry *entry = findRenderTarget(presenter, desc)) {
         return entry->sample_view;
     }
-    if (linear_bgra && (!desc.linear || desc.depth ||
-        desc.bits_per_pixel != 32u || desc.width == 0u || desc.height == 0u ||
-        desc.width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-        desc.height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-        desc.pitch < desc.width * 4u || draw.texture_bytes == nullptr ||
-        static_cast<uint64_t>(desc.height - 1u) * desc.pitch + desc.width * 4u >
-            draw.texture_byte_count)) {
-        return nullptr;
+    if (linear_tex) {
+        const uint32_t bpp_bytes = desc.bits_per_pixel / 8u;
+        if (desc.depth || bpp_bytes == 0u || desc.width == 0u || desc.height == 0u ||
+            desc.width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            desc.height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            desc.pitch < desc.width * bpp_bytes || draw.texture_bytes == nullptr ||
+            static_cast<uint64_t>(desc.height - 1u) * desc.pitch + static_cast<uint64_t>(desc.width) * bpp_bytes >
+                draw.texture_byte_count) {
+            return nullptr;
+        }
     }
     const auto cached = presenter->texture_index.equal_range(desc.data);
-    const bool fingerprinted = !linear_bgra && draw.texture_bytes != nullptr;
+    const bool fingerprinted = !linear_tex && draw.texture_bytes != nullptr;
     const uint64_t fingerprint = fingerprinted
         ? textureFingerprint(draw.texture_bytes, draw.texture_byte_count) : 0u;
     for (auto it = cached.first; it != cached.second; ++it) {
@@ -2697,20 +2880,27 @@ ID3D11ShaderResourceView *lookupTexture(
                 entry.used = false;
                 break;
             }
-            if (linear_bgra) {
+            if (linear_tex) {
                 ID3D11Resource *resource = nullptr;
                 entry.view->GetResource(&resource);
-                presenter->context->UpdateSubresource(
-                    resource, 0u, nullptr, draw.texture_bytes, desc.pitch, 0u);
+                if (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_LIN_A8R8G8B8) {
+                    presenter->context->UpdateSubresource(
+                        resource, 0u, nullptr, draw.texture_bytes, desc.pitch, 0u);
+                } else {
+                    std::vector<uint8_t> converted(static_cast<size_t>(desc.width) * desc.height * 4u);
+                    unpackLinearTextureToBgra8(desc, static_cast<const uint8_t *>(draw.texture_bytes), converted.data());
+                    presenter->context->UpdateSubresource(
+                        resource, 0u, nullptr, converted.data(), desc.width * 4u, 0u);
+                }
                 releaseCom(resource);
             }
             return entry.view;
         }
     }
-    const DXGI_FORMAT format = linear_bgra
+    const DXGI_FORMAT format = linear_tex
         ? DXGI_FORMAT_B8G8R8A8_UNORM : hostTextureFormat(desc.format_byte);
     if (format == DXGI_FORMAT_UNKNOWN || draw.texture_bytes == nullptr ||
-        draw.texture_byte_count == 0u || (desc.linear && !linear_bgra)) {
+        draw.texture_byte_count == 0u || (desc.linear && !linear_tex)) {
         return nullptr;
     }
 
@@ -2721,16 +2911,23 @@ ID3D11ShaderResourceView *lookupTexture(
     texture_desc.ArraySize = 1u;
     texture_desc.Format = format;
     texture_desc.SampleDesc.Count = 1u;
-    texture_desc.Usage = linear_bgra ? D3D11_USAGE_DEFAULT : D3D11_USAGE_IMMUTABLE;
+    texture_desc.Usage = linear_tex ? D3D11_USAGE_DEFAULT : D3D11_USAGE_IMMUTABLE;
     texture_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
     std::vector<D3D11_SUBRESOURCE_DATA> subresources(levels);
     D3D11_SUBRESOURCE_DATA &initial = subresources[0];
     std::vector<uint8_t> unswizzled;
 
-    if (linear_bgra) {
-        initial.pSysMem = draw.texture_bytes;
-        initial.SysMemPitch = desc.pitch;
+    if (linear_tex) {
+        if (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_LIN_A8R8G8B8) {
+            initial.pSysMem = draw.texture_bytes;
+            initial.SysMemPitch = desc.pitch;
+        } else {
+            unswizzled.resize(static_cast<size_t>(desc.width) * desc.height * 4u);
+            unpackLinearTextureToBgra8(desc, static_cast<const uint8_t *>(draw.texture_bytes), unswizzled.data());
+            initial.pSysMem = unswizzled.data();
+            initial.SysMemPitch = desc.width * 4u;
+        }
     } else if (palettized) {
         const size_t texels = static_cast<size_t>(desc.width) * desc.height;
         if (desc.width == 0u || desc.height == 0u ||
@@ -2754,10 +2951,11 @@ ID3D11ShaderResourceView *lookupTexture(
         initial.pSysMem = unswizzled.data();
         initial.SysMemPitch = desc.width * 4u;
     } else if (isSwizzledTextureFormat(desc.format_byte)) {
+        const size_t texels = static_cast<size_t>(desc.width) * desc.height;
         const uint32_t texel_bytes = desc.bits_per_pixel / 8u;
+        if (texels * texel_bytes > draw.texture_byte_count) return nullptr;
 
-        unswizzled.resize(
-            static_cast<size_t>(desc.width) * desc.height * texel_bytes);
+        unswizzled.resize(texels * texel_bytes);
         if (!recomp_d3d_texture_unswizzle(
                 static_cast<const uint8_t *>(draw.texture_bytes),
                 unswizzled.data(),
@@ -2766,8 +2964,17 @@ ID3D11ShaderResourceView *lookupTexture(
                 texel_bytes)) {
             return nullptr;
         }
-        initial.pSysMem = unswizzled.data();
-        initial.SysMemPitch = desc.width * texel_bytes;
+        if (desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_A8R8G8B8 &&
+            desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_A8) {
+            std::vector<uint8_t> bgra(texels * 4u);
+            convertRowMajorToBgra8(desc.format_byte, unswizzled.data(), static_cast<uint32_t>(texels), bgra.data());
+            unswizzled = std::move(bgra);
+            initial.pSysMem = unswizzled.data();
+            initial.SysMemPitch = desc.width * 4u;
+        } else {
+            initial.pSysMem = unswizzled.data();
+            initial.SysMemPitch = desc.width * texel_bytes;
+        }
     } else {
         const uint32_t block_bytes = desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1 ? 8u : 16u;
         uint32_t width = desc.width, height = desc.height, offset = 0u;

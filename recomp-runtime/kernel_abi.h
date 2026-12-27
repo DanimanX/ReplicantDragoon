@@ -198,5 +198,9 @@ void recomp_kernel_queue_user_apc(
 void recomp_kernel_drain_dpcs(void);
 /* Signal expired timers and queue their DPCs; returns the number queued. */
 unsigned recomp_kernel_expire_timers(void);
+/* Cooperatively yield the current guest fiber to other ready threads. */
+int recomp_kernel_yield(void);
+/* Close a synthetic event/mutant handle when NtClose is called on it. */
+int recomp_kernel_thread_close_handle(uint32_t handle);
 
 #endif

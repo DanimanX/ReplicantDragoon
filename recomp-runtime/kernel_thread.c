@@ -30,7 +30,8 @@ enum {
     DISPATCHER_SIGNAL_STATE = 0x04u,
     TIMER_DUE_TIME = 0x10u,
     TIMER_DPC = 0x20u,
-    MAX_EVENTS = 64u,
+    MAX_WAIT_OBJECTS = 64u,
+    MAX_EVENTS = 512u,
     MAX_THREADS = 32u,
 };
 
@@ -67,11 +68,11 @@ typedef struct GuestThread {
     bool waiting;
     bool alertable;
     bool wait_all;
-    uint32_t objects[MAX_EVENTS];
+    uint32_t objects[MAX_WAIT_OBJECTS];
     uint32_t object_count;
     uint64_t deadline;
     uint32_t wait_result;
-    UserApc apcs[MAX_EVENTS];
+    UserApc apcs[MAX_WAIT_OBJECTS];
     unsigned apc_count;
 } GuestThread;
 
@@ -117,7 +118,7 @@ void recomp_kernel_queue_user_apc(
     uint32_t routine, uint32_t context, uint32_t io_status_block)
 {
     GuestThread *thread = &sched.threads[sched.current_thread];
-    if (thread->apc_count == MAX_EVENTS) {
+    if (thread->apc_count == MAX_WAIT_OBJECTS) {
         recomp_stop(2, "kernel:user-apc-queue-full");
     }
     thread->apcs[thread->apc_count++] =
@@ -553,6 +554,39 @@ static VOID WINAPI thread_entry(void *parameter)
         *recomp_memory_u32(0x00485b44u) = 1u;
         exit_thread(0xf0000001u);
     }
+    /* CRI Sofdec background decode thread (PDO USA 0x00233D60) loops without
+       yielding whenever sub_00236C40() returns non-zero (more packets ready),
+       assuming preemptive scheduling. Yield cooperatively between packets so
+       the main thread presents frames and processes START skip input. */
+    if (thread->entry == 0x0022d5e6u &&
+        *recomp_memory_u32(thread->registers.esp + 4u) == 0x00233d60u) {
+        while (*recomp_memory_u32(0x00485b50u) == 0u) {
+            *recomp_memory_u32(0x00485b30u) += 1u;
+            kernel_call_guest(0x00236c40u, NULL, 0u);
+            uint32_t more_work = recomp_runtime.registers.eax;
+            if (more_work == 0u || *recomp_memory_u32(0x00485b24u) == 1u) {
+                if (*recomp_memory_u32(0x00485b24u) == 1u) {
+                    *recomp_memory_u32(0x00485b24u) = 0u;
+                    uint32_t prio_args[2] = {
+                        *recomp_memory_u32(0x0050b53cu),
+                        *recomp_memory_u32(0x00485b1cu),
+                    };
+                    kernel_call_guest(0x0022d350u, prio_args, 2u);
+                }
+                uint32_t cb = *recomp_memory_u32(0x00485b38u);
+                if (cb != 0u) {
+                    uint32_t arg = *recomp_memory_u32(0x00485b3cu);
+                    kernel_call_guest(cb, &arg, 1u);
+                }
+                uint32_t h = *recomp_memory_u32(0x0050b53cu);
+                kernel_call_guest(0x0022d43cu, &h, 1u);
+            } else {
+                schedule();
+            }
+        }
+        *recomp_memory_u32(0x00485b54u) = 1u;
+        exit_thread(0xf0000001u);
+    }
     recomp_dispatch_indirect_site(thread->entry,
         thread->registers.esp + 12u, __FILE__, __LINE__);
     exit_thread(recomp_runtime.registers.eax);
@@ -965,9 +999,9 @@ static void wait_multiple(bool handles)
     uint32_t count = kernel_arg(1u);
     uint32_t array = kernel_arg(2u);
     uint32_t type = kernel_arg(3u);
-    uint32_t objects[MAX_EVENTS];
+    uint32_t objects[MAX_WAIT_OBJECTS];
     uint32_t argc = handles ? 6u : 8u;
-    if (count == 0u || count > MAX_EVENTS || type > 1u || array == 0u) {
+    if (count == 0u || count > MAX_WAIT_OBJECTS || type > 1u || array == 0u) {
         kernel_return(argc, THREAD_STATUS_INVALID_PARAMETER);
         return;
     }
@@ -1005,8 +1039,40 @@ static void bridge_nt_user_io_apc_dispatcher(void)
         io_status_block,
     };
 
+    if (routine == 0x0026f360u && io_status_block != 0u) {
+        uint32_t owner_obj = *recomp_memory_u32(io_status_block + 0x10u);
+        uint32_t evt_obj = owner_obj != 0u ? *recomp_memory_u32(owner_obj + 0x140u) : 0u;
+        if (evt_obj == 0u) {
+            fprintf(stderr, "recomp apc: skipping stale 0x0026f360 iosb=0x%08x owner=0x%08x bytes=%u\n",
+                    io_status_block, owner_obj, arguments[1]);
+            kernel_return(3u, 0u);
+            return;
+        }
+    }
     kernel_call_guest(routine, arguments, 3u);
     kernel_return(3u, 0u);
+}
+
+int recomp_kernel_yield(void)
+{
+    if (!sched.scheduler_started) return 0;
+    schedule();
+    return 1;
+}
+
+int recomp_kernel_thread_close_handle(uint32_t handle)
+{
+    for (unsigned i = 0u; i < MAX_EVENTS; ++i) {
+        if (sched.events[i].handle == handle && handle != 0u) {
+            if (sched.events[i].object != 0u) {
+                xbox_HeapFree(sched.events[i].object);
+            }
+            sched.events[i].handle = 0u;
+            sched.events[i].object = 0u;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static void bridge_nt_yield_execution(void)

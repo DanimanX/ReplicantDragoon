@@ -481,7 +481,11 @@ void recomp_d3d_clear_adapter(void)
         recomp_stop(2, "d3d-clear:model:%u", (unsigned)result.error);
     }
     if (!recomp_d3d_frame_adapter_target(&result.command.data.clear.target)) {
-        recomp_stop(2, "d3d-clear:render-target");
+        /* Dummy/null-data offscreen targets (e.g. PDO depth-only shadow pass
+           at 0x004EB1D4) are skipped cleanly just like declined offscreen draws. */
+        recomp_runtime.registers.eax = saved_eax;
+        recomp_runtime.registers.esp = entry_esp + 28u;
+        return;
     }
     presenter_error = recomp_d3d_frame_adapter_submit(&result.command);
     recomp_d3d_frame_adapter_exit_if_closed(presenter_error);

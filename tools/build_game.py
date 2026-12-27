@@ -36,7 +36,7 @@ VERSIONS = {
         recipe="pdo-usa",
         forwards="program_forwards_pdo.c",
         suffix="",
-        program="7d7ed47e0d995b41ea026f304c6216ae23c1d0c5c6a3f1c636082cbf880f2ae1",
+        program="3be9e1c4790e99b724bb639ba5f392fe207d764e85afdbcccc1b052de6ce08d0",
         ebp=0,
     ),
 }

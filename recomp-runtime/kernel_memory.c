@@ -441,14 +441,32 @@ static void bridge_mm_set_address_protect(void)
     kernel_return(3u, 0u);
 }
 
+static bool overlaps_active_allocation(uint32_t base, uint32_t size)
+{
+    uint64_t start = base;
+    uint64_t end = start + size;
+    for (size_t i = 0; i < MAX_ALLOCATIONS; ++i) {
+        if (!allocations[i].active) continue;
+        uint64_t a_start = allocations[i].base;
+        uint64_t a_end = a_start + (allocations[i].capacity != 0u
+            ? allocations[i].capacity : allocations[i].size);
+        if (start < a_end && a_start < end) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void bridge_nt_allocate_virtual_memory(void)
 {
     uint32_t base_pointer = kernel_arg(1u);
     uint32_t size_pointer = kernel_arg(3u);
+    uint32_t alloc_type = kernel_arg(4u);
     uint32_t base;
     uint32_t size;
     uint32_t protect = kernel_arg(5u);
     uint32_t status = STATUS_SUCCESS;
+    const uint32_t MEM_RESERVE = 0x00002000u;
 
     if (base_pointer == 0u || size_pointer == 0u) {
         kernel_return(5u, STATUS_INVALID_PARAMETER);
@@ -457,30 +475,41 @@ static void bridge_nt_allocate_virtual_memory(void)
 
     base = *recomp_memory_u32(base_pointer);
     size = *recomp_memory_u32(size_pointer);
-    Allocation *existing = base == 0u ? NULL : find_containing_allocation(base);
-    if (size == 0u) {
+    uint32_t aligned_base = base & ~0xfffu;
+    uint64_t end_addr = (uint64_t)base + size;
+    uint64_t aligned_end = (end_addr + 0xfffu) & ~(uint64_t)0xfffu;
+    uint32_t aligned_size = (size == 0u || aligned_end <= aligned_base ||
+        aligned_end - aligned_base > UINT32_MAX)
+        ? 0u : (uint32_t)(aligned_end - aligned_base);
+    Allocation *existing = base == 0u ? NULL : find_containing_allocation(aligned_base);
+    if (size == 0u || aligned_size == 0u) {
         status = STATUS_INVALID_PARAMETER;
     } else if (base == 0u) {
-        base = allocate_guest(
-            size, 0x1000u, protect == 0u ? PAGE_READWRITE : protect,
+        aligned_base = allocate_guest(
+            aligned_size, 0x1000u, protect == 0u ? PAGE_READWRITE : protect,
             ALLOCATION_VIRTUAL);
-        if (base == 0u) {
+        if (aligned_base == 0u) {
             status = STATUS_NO_MEMORY;
         }
     } else if (existing != NULL && existing->kind == ALLOCATION_VIRTUAL &&
-               (uint64_t)base + size <= (uint64_t)existing->base + existing->size) {
+               (uint64_t)aligned_base + aligned_size <=
+                   (uint64_t)existing->base + existing->size) {
         /* Committing inside a tracked region keeps its contents. */
-    } else if (!guest_range_is_mapped(base, size) ||
+    } else if ((alloc_type & MEM_RESERVE) == 0u ||
+               overlaps_active_allocation(aligned_base, aligned_size) ||
+               !guest_range_is_mapped(aligned_base, aligned_size) ||
                track_allocation(
-                   base, size, protect == 0u ? PAGE_READWRITE : protect,
+                   aligned_base, aligned_size,
+                   protect == 0u ? PAGE_READWRITE : protect,
                    ALLOCATION_VIRTUAL) == NULL) {
         status = STATUS_NO_MEMORY;
     } else {
-        recomp_guest_memset(base, 0, size);
+        recomp_guest_memset(aligned_base, 0, aligned_size);
     }
 
     if (status == STATUS_SUCCESS) {
-        *recomp_memory_u32(base_pointer) = base;
+        *recomp_memory_u32(base_pointer) = aligned_base;
+        *recomp_memory_u32(size_pointer) = aligned_size;
     }
     kernel_return(5u, status);
 }
