@@ -29,11 +29,27 @@ void (*recomp_d3d_overlay_hooks[RECOMP_D3D_OVERLAY_HOOKS])(const RecompD3dPresen
 /* DOA3 (D3D8 3925) addresses and CDevice fields; evidence in
    docs/doa3-d3d-frame.md. */
 enum {
+#if defined(RECOMP_PDO_USA_BINDINGS)
+    /* Panzer Dragoon Orta (USA, D3D8 4928) frame entry points & CDevice fields. */
+    D3D_DEVICE_CLEAR_ADDRESS = 0x002b53f0u,
+    D3D_DEVICE_PRESENT_ADDRESS = 0x00000000u,
+    D3D_DEVICE_SWAP_4134_ADDRESS = 0x002bafc0u,
+    D3D_DEVICE_SET_GAMMA_ADDRESS = 0x002ad9e0u,
+    D3D_DEVICE_BLOCK_VBLANK_ADDRESS = 0x002adcb0u,
+    D3D_DEVICE_RENDER_TARGET = 0x21b4u,
+    D3D_DEVICE_DEPTH_STENCIL = 0x21b8u,
+    D3D_DEVICE_BACK_BUFFER_TABLE = 0x21c0u,
+    D3D_DEVICE_AUTO_DEPTH = 0x2218u,
+    D3D_DEVICE_STATIC_ADDRESS = 0x002bdeb0u,
+    D3D_DEVICE_FRAME_COUNTER = 0x2c10u,
+    D3D_SURFACE_SIZE = 0x10u,
+#else
     D3D_DEVICE_CLEAR_ADDRESS = 0x001b3390u,
     D3D_DEVICE_PRESENT_ADDRESS = 0x001b5850u,
     /* Japan 3.1 (D3D8 4134) calls Swap where the USA build calls Present. */
     D3D_DEVICE_SWAP_4134_ADDRESS = 0x001e14d0u,
     D3D_DEVICE_SET_GAMMA_ADDRESS = 0x001b0e00u,
+    D3D_DEVICE_BLOCK_VBLANK_ADDRESS = 0x001b1130u,
 #ifdef RECOMP_DOA3_JP_BINDINGS
     /* D3D8 4134 (Japan 3.1): surfaces stay embedded, but GetBackBuffer reads
        a pointer table that Swap rotates, and the back-buffer size is only in
@@ -59,6 +75,7 @@ enum {
     D3D_DEVICE_STATIC_ADDRESS = 0x001c0800u,
     /* Incremented by every guest Present; SetGammaRamp reads its low bit. */
     D3D_DEVICE_FRAME_COUNTER = 0x2b60u,
+#endif
 #endif
 };
 
@@ -322,7 +339,7 @@ bool recomp_d3d_frame_adapter_target(RecompD3dPresenterTarget *target)
     *target = (RecompD3dPresenterTarget){0};
     color = *recomp_memory_u32(
         frame_device_address + D3D_DEVICE_RENDER_TARGET);
-#ifdef RECOMP_DOA3_JP_BINDINGS
+#if defined(RECOMP_DOA3_JP_BINDINGS) || defined(RECOMP_PDO_USA_BINDINGS)
     back = *recomp_memory_u32(
         frame_device_address + D3D_DEVICE_BACK_BUFFER_TABLE);
 #else
@@ -420,7 +437,7 @@ static void ensure_initialized(void)
     if (frame_state.initialized) {
         return;
     }
-#ifdef RECOMP_DOA3_JP_BINDINGS
+#if defined(RECOMP_DOA3_JP_BINDINGS) || defined(RECOMP_PDO_USA_BINDINGS)
     {
         /* D3DSIZE: width - 1 in bits 0-11, height - 1 in bits 12-23. */
         const uint32_t back = *recomp_memory_u32(
@@ -643,7 +660,7 @@ static void present_frame(uint32_t entry_esp, RecompD3dFrameResult result)
             dump_set = at_text != NULL;
             dump_at = dump_set ? strtoul(at_text, NULL, 10) : 0ul;
         }
-#ifdef RECOMP_DOAXBV_BINDINGS
+#if defined(RECOMP_DOAXBV_BINDINGS) || defined(RECOMP_PDO_USA_BINDINGS)
         const uint32_t transform_base = 0x0810u;
 #elif defined(RECOMP_DOA3_JP_BINDINGS)
         const uint32_t transform_base = 0x0750u; /* 4134 SetTransform */
@@ -762,14 +779,13 @@ static void set_gamma_ramp(void)
 
 RecompFunction recomp_d3d_frame_lookup_manual(uint32_t guest_address)
 {
+    if (guest_address == 0u) return NULL;
     switch (guest_address) {
     case D3D_DEVICE_SET_GAMMA_ADDRESS:
         return set_gamma_ramp;
     case D3D_DEVICE_CLEAR_ADDRESS:
         return recomp_d3d_clear_adapter;
-    /* D3D8 3925: zero arguments, ret; replace the hardware event wait
-       with the same vblank model used by Present. */
-    case 0x001b1130u:
+    case D3D_DEVICE_BLOCK_VBLANK_ADDRESS:
         return block_until_vertical_blank;
     case D3D_DEVICE_PRESENT_ADDRESS:
         return recomp_d3d_present_adapter;

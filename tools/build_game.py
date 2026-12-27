@@ -36,7 +36,7 @@ VERSIONS = {
         recipe="pdo-usa",
         forwards="program_forwards_pdo.c",
         suffix="",
-        program="a406af9ae2ecaf4f662d0fb178f8a7eced6fbb9ed2f66399883c0efc5aa0ec01",
+        program="2a9fbcf90eef0d50452f140c73120764b5ac3259b30c128ecf64868551b19502",
         ebp=0,
     ),
 }
@@ -225,6 +225,71 @@ def windows_tools():
     return bins
 
 
+def ensure_xadd_lifter_patch():
+    """Ensure xboxrecomp lifts `lock xadd` with atomic `_fa`/`_fas` flag tracking (required for COM Release)."""
+    lifter_py = LIFTER / "tools" / "recomp" / "lifter.py"
+    if not lifter_py.is_file():
+        return
+    src = lifter_py.read_text(encoding="utf-8")
+    if '"lock xadd"' in src and '_xadd_src' in src:
+        return
+    old_eflags = '    "cmpxchg",           # Compare-and-exchange sets ZF\n    "xadd",              # Exchange-and-add sets flags\n})'
+    new_eflags = '    "cmpxchg", "lock cmpxchg",  # Compare-and-exchange sets ZF\n    "xadd", "lock xadd",        # Exchange-and-add sets flags\n})'
+    src = src.replace(old_eflags, new_eflags, 1)
+    src = src.replace('    "lock xadd",           # Lock prefix - complex flag behavior\n', '', 1)
+    old_jcc = (
+        '    if flag_setter == "xadd":\n'
+        '        if jcc in ("je", "jz"):\n'
+        '            return f"({lhs} == 0)", desc\n'
+        '        if jcc in ("jne", "jnz"):\n'
+        '            return f"({lhs} != 0)", desc\n'
+        '        return None'
+    )
+    new_jcc = (
+        '    if flag_setter in ("xadd", "lock xadd"):\n'
+        '        if jcc in ("je", "jz"):\n'
+        '            return "(_fa == 0)", desc\n'
+        '        if jcc in ("jne", "jnz"):\n'
+        '            return "(_fa != 0)", desc\n'
+        '        if jcc == "js":\n'
+        '            return "(_fas < 0)", desc\n'
+        '        if jcc == "jns":\n'
+        '            return "(_fas >= 0)", desc\n'
+        '        return None'
+    )
+    src = src.replace(old_jcc, new_jcc, 1)
+    src = src.replace('    if flag_setter == "cmpxchg":', '    if flag_setter in ("cmpxchg", "lock cmpxchg"):', 1)
+    old_emit = (
+        '                if atomic_m == "xadd":\n'
+        '                    # dst = dst + src, and src receives dst\'s old value.\n'
+        '                    return [\n'
+        '                        "{ uint32_t _old = RECOMP_ATOMIC_ADD32("\n'
+        '                        f"XBOX_PTR({addr}), {src});",\n'
+        '                        "  " + _fmt_operand_write(ops[1], "_old") + " }"\n'
+        '                        f"  /* {m} */",\n'
+        '                    ]'
+    )
+    new_emit = (
+        '                if atomic_m == "xadd":\n'
+        '                    cf_line = (\n'
+        '                        ["  _cf = (int)((((uint64_t)_old + (uint64_t)_xadd_src) >> 32) & 1);"]\n'
+        '                        if self.needs_cf else []\n'
+        '                    )\n'
+        '                    return [\n'
+        '                        "{ uint32_t _xadd_src = " + src + ";",\n'
+        '                        "  uint32_t _old = RECOMP_ATOMIC_ADD32("\n'
+        '                        f"XBOX_PTR({addr}), _xadd_src);",\n'
+        '                        "  _fa = _old + _xadd_src; _fb = _xadd_src;",\n'
+        '                        "  _fas = (int32_t)_fa; _fbs = (int32_t)_fb;",\n'
+        '                        *cf_line,\n'
+        '                        "  " + _fmt_operand_write(ops[1], "_old") + " }"\n'
+        '                        f"  /* {m} */",\n'
+        '                    ]'
+    )
+    src = src.replace(old_emit, new_emit, 1)
+    lifter_py.write_text(src, encoding="utf-8")
+
+
 def build(source, movies=True, extractor=None):
     windows = sys.platform == "win32"
     disc = find_disc(source, extractor)
@@ -253,7 +318,8 @@ def build(source, movies=True, extractor=None):
     recipe = ROOT / "tools" / version["recipe"]
     functions = work / "functions.json"
     functions.write_bytes(gzip.decompress((recipe / "functions.json.gz").read_bytes()))
-    print(f"Lifting {xbe.name} (16,831 functions -> C chunks)...", flush=True)
+    ensure_xadd_lifter_patch()
+    print(f"Lifting {xbe.name} -> C chunks...", flush=True)
     run_logged([sys.executable, "-u", "-m", "tools.recomp", xbe, "--all", "--split", "1000",
                 "--game-name", "Panzer Dragoon Orta",
                 "--functions", functions, "--disasm-dir", work / "none",

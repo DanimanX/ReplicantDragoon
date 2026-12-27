@@ -21,7 +21,7 @@ A native, multi-platform **static recompilation and decompilation port** of **Pa
 - **Android (`arm64-v8a` APK)** — **SDL3 + Vulkan** with ADPF 60 FPS hints, Snapdragon Prime/Gold pinning, ARM Mali/MediaTek DXT1/3/5 software fallback, persistent SPIR-V cache, toggleable touch controls, and Android SAF disc folder importer. See [docs/android.md](docs/android.md).
 - **Nintendo Switch (`.nro`)** — Powered by **devkitA64 + libnx + Turbo Switch Vulkan (Mesa 26.2.3 NVK)** with Tegra X1 GM20B Vulkan presentation and native AArch64 cooperative fibers. See [docs/nintendo-switch.md](docs/nintendo-switch.md).
 
-Built on the `xboxrecomp` static x86→C lifter and the **ProjectTenshin** native Xbox runtime, **ReplicantDragoon** lifts all **16,831 functions** (`2,395,185` lines of C across 17 authenticated chunks, `0` failed, `0` unrecovered EBP frames) from your legally owned *Panzer Dragoon Orta* `default.xbe` directly to native machine code.
+Built on the `xboxrecomp` static x86→C lifter and the **ProjectTenshin** native Xbox runtime, **ReplicantDragoon** lifts **17,543 functions** (`2,250,848` lines of C across 18 authenticated chunks + **122 verified XDK 4928 manual hooks**) from your legally owned *Panzer Dragoon Orta* `default.xbe` directly to native machine code — booting natively at **60 FPS on Apple Silicon Metal** through the SEGA / Smilebit / Sofdec intro logos, animated **Title Screen**, **Main Menu**, and **Difficulty Select** with native CoreAudio sound effects.
 
 > **Bring Your Own Data (BYOD):** Zero copyrighted Xbox binaries, game assets, or ROM-derived compiled code are included in this repository or its GitHub Releases. You must supply your own legally obtained *Panzer Dragoon Orta* (USA) Xbox disc image and build your local runner with `./build_game.sh` (macOS/Linux) or `build_game.bat` (Windows).
 >
@@ -30,15 +30,15 @@ Built on the `xboxrecomp` static x86→C lifter and the **ProjectTenshin** nativ
 ---
 
 <div align="center">
-  <img src="assets/dragoon_gameplay.gif" alt="ReplicantDragoon — Panzer Dragoon Orta in native 16:9 widescreen with Base/Heavy/Glide Wing morphing, 360-degree radar, and multi-target homing lasers" width="640" />
+  <img src="assets/dragoon_title.gif" alt="ReplicantDragoon — Real-time Apple Silicon Metal capture of Panzer Dragoon Orta animated Title Screen at 60 FPS" width="640" />
 
-  <sub>Native <strong>16:9 widescreen</strong> presentation target with 1×–8× internal resolution scaling, MSAA 2×/4×, Base / Heavy / Glide Wing morphing, 360° radar, and locked <strong>60.0 FPS</strong> Metal / D3D11 / Vulkan rendering.</sub>
+  <sub><strong>Real-time capture</strong> from <code>recomp_program_runner</code> running natively on <strong>macOS Apple Silicon (ARM64 Metal)</strong> at 60 FPS — animated Title Screen reveal with rotating cyan sigil, particle sparkles, Orta fade-in, and zero declined draws.</sub>
 
   <br/><br/>
 
-  <img src="assets/dragoon_pipeline.gif" alt="ReplicantDragoon static recompilation pipeline and ProjectTenshin optimization telemetry" width="640" />
+  <img src="assets/dragoon_menu.gif" alt="ReplicantDragoon — Real-time Apple Silicon Metal capture of Panzer Dragoon Orta Title Screen to Main Menu and Difficulty Select" width="640" />
 
-  <sub>End-to-end static recompilation pipeline (<code>default.xbe</code> → <code>xboxrecomp</code> → Native AOT → Async GPU Render Thread) with verified ProjectTenshin optimizations.</sub>
+  <sub><strong>Real-time capture</strong> on Apple Silicon Metal — Title Screen → Press START → Main Menu (<code>NEW GAME / CONTINUE / PANDORA'S BOX / TUTORIAL / OPTIONS</code>) → Difficulty Select (<code>EASY / NORMAL / HARD</code>) with native CoreAudio SFX.</sub>
 </div>
 
 ---
@@ -53,8 +53,9 @@ Built on the `xboxrecomp` static x86→C lifter and the **ProjectTenshin** nativ
 | **Image Size** | `0x00508E60` (`5.03 MB` across 16 sections: `.text`, `MMATRIX`, `D3D`, `D3DX`, `DSOUND`, `WMADEC`, `PSGSFD*`, `XGRPH`, `XPP`, `.rdata`, `APPDATA`, `DOLBY`) |
 | **Entry Point (Retail)** | `0x00231E6C` · **Kernel Imports:** `115` |
 | **`default.xbe` SHA-256** | `c1af4eafccc02e11105d606b177263216cb7aa71bf1fbe8486ddfc3b1b848d2c` |
-| **Static Lift Result** | **16,831 / 16,831 functions translated** (`0` failed) · **2,395,185 lines C** · **17 chunks** · `0` EBP prologue overrides |
-| **Manifest SHA-256** | `c28b4fe4a0f5a76d31499b960d4bf49312453cac8cf560a89ebd478439d8e6cc` |
+| **Static Lift Result** | **17,543 functions translated** + **122 verified XDK 4928 manual hooks** · **2,250,848 lines C** · **18 chunks** · `0` EBP prologue overrides |
+| **Manifest SHA-256** | `2a9fbcf90eef0d50452f140c73120764b5ac3259b30c128ecf64868551b19502` |
+| **Live Bring-Up Status** | **Booting at 60 FPS on Apple Silicon Metal** — SEGA / Smilebit / Sofdec logos → Animated Title Screen → Main Menu → Difficulty Select + native CoreAudio SFX |
 
 ---
 

@@ -7,6 +7,20 @@
 #include <string.h>
 
 enum {
+#ifdef RECOMP_PDO_USA_BINDINGS
+    /* Panzer Dragoon Orta (USA, XAPILIB 4928, XPP section). */
+    XINIT_DEVICES_ADDRESS = 0x003068d4u,
+    XINIT_DEVICES_THUNK_ADDRESS = 0x003075afu,
+    XGET_DEVICES_ADDRESS = 0x003075b4u,
+    XGET_DEVICE_CHANGES_ADDRESS = 0x00000000u,
+    XINPUT_OPEN_ADDRESS = 0x0030c55du,
+    XINPUT_CLOSE_ADDRESS = 0x0030c5b3u,
+    XINPUT_GET_CAPABILITIES_ADDRESS = 0x0030c5bfu,
+    XINPUT_GET_STATE_ADDRESS = 0x0030c79du,
+    XINPUT_SET_STATE_ADDRESS = 0x0030c809u,
+    XINPUT_POLL_ADDRESS = 0x0030c83cu,
+    XAPI_GAMEPAD_DEVICE_TYPE = 0x003067ccu,
+#else
     XINIT_DEVICES_ADDRESS = 0x001e5d4cu,
     XINIT_DEVICES_THUNK_ADDRESS = 0x001e6953u,
     XGET_DEVICES_ADDRESS = 0x001e6958u,
@@ -16,7 +30,9 @@ enum {
     XINPUT_GET_CAPABILITIES_ADDRESS = 0x001e6ebbu,
     XINPUT_GET_STATE_ADDRESS = 0x001e70adu,
     XINPUT_SET_STATE_ADDRESS = 0x001e711eu,
+    XINPUT_POLL_ADDRESS = 0x00000000u,
     XAPI_GAMEPAD_DEVICE_TYPE = DOA3(0x001e59e0u, 0x00210800u, 0x00211140u),
+#endif
     XINPUT_CAPABILITIES_SIZE = 25u,
     XINPUT_CAPABILITIES_RUMBLE_OFFSET = 0x15u,
     XINPUT_CAPABILITIES_RUMBLE_SIZE = 4u,
@@ -300,8 +316,15 @@ static void xinput_set_state_adapter(void)
     finish(entry_esp, 2u, result);
 }
 
+static void xinput_poll_adapter(void)
+{
+    uint32_t entry_esp = recomp_runtime.registers.esp;
+    finish(entry_esp, 1u, ERROR_SUCCESS);
+}
+
 RecompFunction recomp_input_lookup_manual(uint32_t guest_address)
 {
+    if (guest_address == 0u) return NULL;
     switch (guest_address) {
     case XINIT_DEVICES_ADDRESS:
     case XINIT_DEVICES_THUNK_ADDRESS:
@@ -320,6 +343,8 @@ RecompFunction recomp_input_lookup_manual(uint32_t guest_address)
         return xinput_get_state_adapter;
     case XINPUT_SET_STATE_ADDRESS:
         return xinput_set_state_adapter;
+    case XINPUT_POLL_ADDRESS:
+        return xinput_poll_adapter;
     default:
         return NULL;
     }

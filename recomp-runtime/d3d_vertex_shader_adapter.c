@@ -7,14 +7,20 @@
 #include <string.h>
 
 enum {
+#ifdef RECOMP_PDO_USA_BINDINGS
+    D3D_DEVICE_SET_VERTEX_SHADER_ADDRESS = 0x002b1d70u,
+    D3D_DEVICE_GLOBAL = 0x002bd708u,
+    D3D_STATE_DIRTY_MASK = 0x002bd714u,
+    D3D_VERTEX_DECLARATION_DIRTY_BITS = 0x00001600u,
+#elif defined(RECOMP_DOA3_JP_BINDINGS)
     D3D_DEVICE_SET_VERTEX_SHADER_ADDRESS = 0x001e7170u,
-#ifdef RECOMP_DOA3_JP_BINDINGS
     /* D3D8 4134 SetVertexShader (0x001E0310) runs the 4928 algorithm below
        with a narrower declaration dirty set. */
     D3D_DEVICE_GLOBAL = DOA3_4134(0x001ede80u, 0x001ee7c0u),
     D3D_STATE_DIRTY_MASK = DOA3_4134(0x001ead68u, 0x001eb6a8u),
     D3D_VERTEX_DECLARATION_DIRTY_BITS = 0x00001200u,
 #else
+    D3D_DEVICE_SET_VERTEX_SHADER_ADDRESS = 0x001e7170u,
     D3D_DEVICE_GLOBAL = 0x001f2978u,
     D3D_STATE_DIRTY_MASK = 0x001f2984u,
     D3D_VERTEX_DECLARATION_DIRTY_BITS = 0x00001600u,
@@ -57,7 +63,7 @@ static void fail_vertex_shader(uint32_t handle)
     recomp_stop(2, "d3d-vertex-shader:0x%08" PRIx32, handle);
 }
 
-#if defined(RECOMP_DOAXBV_BINDINGS) || defined(RECOMP_DOA3_JP_BINDINGS)
+#if defined(RECOMP_DOAXBV_BINDINGS) || defined(RECOMP_DOA3_JP_BINDINGS) || defined(RECOMP_PDO_USA_BINDINGS)
 void recomp_d3d_set_vertex_shader_adapter(void)
 {
     uint32_t entry_esp = recomp_runtime.registers.esp;
@@ -170,7 +176,7 @@ void recomp_d3d_set_vertex_shader_adapter(void)
 RecompFunction recomp_d3d_vertex_shader_lookup_manual(uint32_t guest_address)
 {
     return guest_address ==
-#ifdef RECOMP_DOAXBV_BINDINGS
+#if defined(RECOMP_DOAXBV_BINDINGS) || defined(RECOMP_PDO_USA_BINDINGS)
         D3D_DEVICE_SET_VERTEX_SHADER_ADDRESS
 #else
         0x001b45f0u

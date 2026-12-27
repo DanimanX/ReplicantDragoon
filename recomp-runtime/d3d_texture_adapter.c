@@ -24,6 +24,27 @@ enum {
     D3D_TEXTURE_DIRTY = 0x00004800u,
     D3D_TEXTURE_FORMAT_DIRTY = 0x4000u,
 };
+#elif defined(RECOMP_PDO_USA_BINDINGS)
+/* Panzer Dragoon Orta (USA, D3D8 4928) texture & stream bindings. */
+enum {
+    D3D_DEVICE_SET_TEXTURE_ADDRESS = 0x002ae810u,
+    D3D_DEVICE_GLOBAL = 0x002bd708u,
+    D3D_STATE_DIRTY_MASK = 0x002bd714u,
+    D3D_TEXTURE_SLOT_OFFSET = 0x00000b38u,
+    D3D_TEXTURE_DATA_OFFSET = 0x00000004u,
+    D3D_TEXTURE_FORMAT_OFFSET = 0x0000000cu,
+    D3D_TEXTURE_SIZE_OFFSET = 0x00000010u,
+    D3D_FORMAT_DESCRIPTOR_TABLE = 0x002bc448u,
+    D3D_TEXTURE_REFERENCE_STEP = 0x00080000u,
+    D3D_TEXTURE_DISABLE_STATE = 0x80000000u,
+    D3D_TEXTURE_DIRTY = 0x00004800u,
+    D3D_TEXTURE_FORMAT_DIRTY = 0x4000u,
+    D3D_DEVICE_FENCE = 0x30u,
+    D3D_STREAM_TABLE = 0x002bdbb0u,
+    D3D_INDEX_DATA = 0x002bd710u,
+    D3D_DEVICE_BASE_VERTEX = 0x001cu,
+    D3D_DEVICE_INDEX_BUFFER = 0x038cu,
+};
 #else
 /* Japan values are D3D8 4134 (0x001DD670, 0x001DFF50, 0x001DD880). */
 enum {
@@ -155,6 +176,8 @@ static void release_texture_resource(uint32_t texture)
     recomp_dispatch_indirect_site(
 #ifdef RECOMP_DOAXBV_BINDINGS
         0x001e7c90u, saved_esp, __FILE__, __LINE__);
+#elif defined(RECOMP_PDO_USA_BINDINGS)
+        0x002b1f20u, saved_esp, __FILE__, __LINE__);
 #else
         /* Temporary seam: resource destruction still uses the verified
            3925 library helper while generated resource creation remains. */
@@ -205,7 +228,7 @@ static void recomp_d3d_set_texture_adapter(void)
     uint32_t device = *recomp_memory_u32(D3D_DEVICE_GLOBAL);
     uint32_t previous_texture;
     uint32_t slot_address;
-#ifdef RECOMP_DOAXBV_BINDINGS
+#if defined(RECOMP_DOAXBV_BINDINGS) || defined(RECOMP_PDO_USA_BINDINGS)
     const uint32_t texture_format_offset = 0x0cu;
 #else
     const uint32_t texture_format_offset = DOA3(0x4dcu, 0x0cu, 0x0000000cu);
@@ -306,8 +329,13 @@ static void set_stream_source(void)
     uint32_t slot = D3D_STREAM_TABLE + stream * 12u;
     retain_resource(buffer);
     drop_resource(*recomp_memory_u32(slot + 8u), device, true);
+#ifdef RECOMP_PDO_USA_BINDINGS
+    *recomp_memory_u32(D3D_STATE_DIRTY_MASK) |=
+        *recomp_memory_u32(slot) == stride ? 0x00000040u : 0x00000070u;
+#else
     *recomp_memory_u32(DOA3(device + 8u, D3D_STATE_DIRTY_MASK, D3D_STATE_DIRTY_MASK)) |=
         *recomp_memory_u32(slot) == stride ? DOA3(0x200u, 0x40u, 0x00000040u) : DOA3(0x280u, 0x70u, 0x00000070u);
+#endif
     *recomp_memory_u32(slot) = stride;
     *recomp_memory_u32(slot + 8u) = buffer;
     recomp_runtime.registers.esp = esp + 16u;
@@ -355,7 +383,10 @@ static void recomp_d3d_texture_lock_rect_adapter(void)
 RecompFunction recomp_d3d_texture_lookup_manual(uint32_t guest_address)
 {
     switch (guest_address) {
-#ifndef RECOMP_DOAXBV_BINDINGS
+#ifdef RECOMP_PDO_USA_BINDINGS
+    case 0x002b19a0u: return set_stream_source;
+    case 0x002ae9c0u: return set_indices;
+#elif !defined(RECOMP_DOAXBV_BINDINGS)
     case 0x001b4230u: return set_stream_source;
     case 0x001b1ea0u: return set_indices;
 #endif

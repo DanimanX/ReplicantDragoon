@@ -27,6 +27,39 @@
 /* DOA3 (DSOUND 3936) wrappers game code calls directly; each forwards to the
    CDirectSound/CDirectSoundBuffer method named. See docs/bring-up.md. */
 enum {
+#ifdef RECOMP_PDO_USA_BINDINGS
+    /* Panzer Dragoon Orta (USA, DSOUND 4928) wrappers. */
+    DIRECT_SOUND_CREATE = 0x002c49edu,
+    DIRECT_SOUND_DO_WORK = 0x002c26a5u,
+    DS_USE_FULL_HRTF = 0x002c12dau,
+    DS_SET_COOPERATIVE_LEVEL = 0x002c1273u,
+    BUF_UNLOCK = 0x002c12a9u,
+    DS_GET_SPEAKER_CONFIG = 0x002c242au,
+    DS_DOWNLOAD_EFFECTS_IMAGE = 0x002c2446u,
+    DS_SET_POSITION = 0x002c446fu,
+    DS_SET_VELOCITY = 0x002c44c8u,
+    DS_COMMIT_DEFERRED_SETTINGS = 0x002c379eu,
+    DS_SET_I3DL2_LISTENER = 0x002c44fdu,
+    DS_CREATE_SOUND_BUFFER = 0x002c4833u,
+    BUF_RELEASE = 0x002c12c4u,
+    BUF_SET_VOLUME = 0x002c24beu,
+    BUF_SET_MIX_BIN_VOLUMES = 0x002c2566u,
+    BUF_SET_DISTANCE = 0x002c388fu,
+    BUF_SET_POSITION = 0x002c38d3u,
+    BUF_SET_VELOCITY = 0x002c3908u,
+    BUF_STOP_EX = 0x00000000u,
+    BUF_SET_LOOP_REGION = 0x002c25dau,
+    BUF_GET_STATUS = 0x002c25fau,
+    BUF_GET_CURRENT_POSITION = 0x002c2616u,
+    BUF_SET_CURRENT_POSITION = 0x002c2636u,
+    BUF_LOCK = 0x002c2652u,
+    BUF_SET_FREQUENCY = 0x002c37b6u,
+    BUF_SET_MIX_BINS = 0x002c254au,
+    BUF_PLAY = 0x002c2582u,
+    BUF_STOP = 0x002c25a6u,
+    BUF_SET_BUFFER_DATA = 0x002c451du,
+    BUF_SET_HEADROOM = 0x002c252eu,
+#else
     DIRECT_SOUND_CREATE = 0x001c7fd9u,        /* (guid, ppDS, punk) */
     DIRECT_SOUND_DO_WORK = 0x001c760du,       /* () */
     DS_USE_FULL_HRTF = 0x001c6b92u,         /* () */
@@ -60,6 +93,7 @@ enum {
     /* DSOUND 4134 only; CRI mwSndOpenPort calls it after CreateSoundBuffer.
        Keyed by its Japan or Europe address. */
     BUF_SET_HEADROOM = DOA3_4134(0x001f1da5u, 0x001f26e5u),           /* (b, headroom) */
+#endif
 #endif
 
     /* Handles live in unmapped guest space, so any direct guest access to a
@@ -1129,8 +1163,8 @@ static void min_distance(void)
     ok_3();
 }
 
-#ifdef RECOMP_DOA3_JP_BINDINGS
-/* 4134 CDirectSoundVoice_SetHeadroom: trade the old headroom for the new one. */
+#if defined(RECOMP_DOA3_JP_BINDINGS) || defined(RECOMP_PDO_USA_BINDINGS)
+/* 4134/4928 CDirectSoundVoice_SetHeadroom: trade the old headroom for the new one. */
 static void buffer_set_headroom(void)
 {
     Buffer *buffer = buffer_at(kernel_arg(1u));
@@ -1144,8 +1178,8 @@ static void buffer_set_headroom(void)
 
 static void mix_bin_volumes(void)
 {
-#ifdef RECOMP_DOA3_JP_BINDINGS
-    /* DSOUND 4134: (b, LPCDSMIXBINS), ret 8. */
+#if defined(RECOMP_DOA3_JP_BINDINGS) || defined(RECOMP_PDO_USA_BINDINGS)
+    /* DSOUND 4134/4928: (b, LPCDSMIXBINS), ret 8. */
     if (tracing()) fprintf(stderr, "recomp audio: mix-bin-volumes target=0x%08x bins=0x%08x\n",
         kernel_arg(1u), kernel_arg(2u));
     ok_2();
@@ -1201,12 +1235,13 @@ SERIALIZED(min_distance)
 SERIALIZED(voice_position)
 SERIALIZED(mix_bin_volumes)
 SERIALIZED(mix_bins)
-#ifdef RECOMP_DOA3_JP_BINDINGS
+#if defined(RECOMP_DOA3_JP_BINDINGS) || defined(RECOMP_PDO_USA_BINDINGS)
 SERIALIZED(buffer_set_headroom)
 #endif
 
 RecompFunction recomp_dsound_api_lookup_manual(uint32_t guest_address)
 {
+    if (guest_address == 0u) return NULL;
     switch (guest_address) {
     case DIRECT_SOUND_CREATE: return direct_sound_create_locked;
     case DIRECT_SOUND_DO_WORK: return do_work_locked;
@@ -1237,7 +1272,7 @@ RecompFunction recomp_dsound_api_lookup_manual(uint32_t guest_address)
     case BUF_PLAY: return buffer_play_locked;
     case BUF_STOP: return buffer_stop_locked;
     case BUF_SET_BUFFER_DATA: return buffer_set_data_locked;
-#ifdef RECOMP_DOA3_JP_BINDINGS
+#if defined(RECOMP_DOA3_JP_BINDINGS) || defined(RECOMP_PDO_USA_BINDINGS)
     case BUF_SET_HEADROOM: return buffer_set_headroom_locked;
 #endif
     default: return NULL;

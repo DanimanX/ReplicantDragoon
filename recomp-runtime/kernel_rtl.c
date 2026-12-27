@@ -255,11 +255,38 @@ static void bridge_rtl_equal_string(void)
     kernel_return(3u, (uint32_t)equal);
 }
 
+static void bridge_rtl_lower_char(void)
+{
+    uint32_t c = kernel_arg(1u) & 0xffu;
+    if (c >= 'A' && c <= 'Z') {
+        c += ('a' - 'A');
+    }
+    kernel_return(1u, c);
+}
+
+static void bridge_rtl_compare_memory_ulong(void)
+{
+    uint32_t source = kernel_arg(1u);
+    uint32_t length = kernel_arg(2u);
+    uint32_t pattern = kernel_arg(3u);
+    uint32_t matched = 0u;
+    uint32_t words = length / 4u;
+    for (uint32_t i = 0u; i < words; ++i) {
+        if (*recomp_memory_u32(source + i * 4u) != pattern) {
+            break;
+        }
+        matched += 4u;
+    }
+    kernel_return(3u, matched);
+}
+
 RecompFunction recomp_kernel_rtl(uint32_t ordinal)
 {
     switch (ordinal) {
+    case 269u: return bridge_rtl_compare_memory_ulong;
     case 279u: return bridge_rtl_equal_string;
     case 289u: return bridge_rtl_init_ansi_string;
+    case 296u: return bridge_rtl_lower_char;
     case 301u: return bridge_rtl_ntstatus_to_dos_error;
     case 304u: return bridge_rtl_time_fields_to_time;
     case 305u: return bridge_rtl_time_to_time_fields;

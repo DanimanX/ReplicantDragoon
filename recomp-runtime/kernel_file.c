@@ -1916,6 +1916,42 @@ static void bridge_nt_set_information_file(void)
             break;
         }
 
+        if (file_information_class == 10u && length >= 16u &&
+            file_information != 0u && file_handles[i].host_path[0] != '\0') {
+            /* Xbox FILE_RENAME_INFORMATION: +0 ReplaceIfExists, +4 RootDir,
+               +8 ANSI_STRING FileName (Length, MaxLength, Buffer). */
+            uint16_t name_len = *recomp_memory_u16(file_information + 8u);
+            uint32_t name_buf = *recomp_memory_u32(file_information + 12u);
+            if (name_len > 0u && name_len < 256u && name_buf != 0u) {
+                char new_name[256];
+                char new_host_path[MAX_PATH_LEN];
+                const char *src = (const char *)recomp_memory(name_buf, name_len);
+                memcpy(new_name, src, name_len);
+                new_name[name_len] = '\0';
+                /* Extract basename if guest passed a full/relative path. */
+                const char *base = new_name;
+                for (const char *p = new_name; *p; ++p) {
+                    if (*p == '\\' || *p == '/') base = p + 1;
+                }
+                /* Replace basename of current host_path. */
+                strncpy(new_host_path, file_handles[i].host_path, sizeof new_host_path - 1u);
+                new_host_path[sizeof new_host_path - 1u] = '\0';
+                char *slash = strrchr(new_host_path, '/');
+                char *bslash = strrchr(new_host_path, '\\');
+                char *sep = (bslash > slash) ? bslash : slash;
+                if (sep != NULL && *base != '\0') {
+                    snprintf(sep + 1, sizeof new_host_path - (size_t)(sep + 1 - new_host_path), "%s", base);
+                    if (rename(file_handles[i].host_path, new_host_path) == 0) {
+                        strncpy(file_handles[i].host_path, new_host_path, sizeof file_handles[i].host_path - 1u);
+                        file_handles[i].host_path[sizeof file_handles[i].host_path - 1u] = '\0';
+                        status = RECOMP_STATUS_SUCCESS;
+                        policy = "host-file-renamed";
+                        break;
+                    }
+                }
+            }
+        }
+
         /* Allocation size is a hint on a host filesystem that grows files on
            demand, so accepting it without acting is faithful, not a stub. */
         status = RECOMP_STATUS_SUCCESS;
@@ -2611,6 +2647,18 @@ uint32_t recomp_kernel_close_file(uint32_t guest_handle, uint32_t owner)
     return status;
 }
 
+static void bridge_nt_flush_buffers_file(void)
+{
+    uint32_t handle = kernel_arg(1u);
+    uint32_t io_status_block = kernel_arg(2u);
+    (void)handle;
+    if (io_status_block != 0u) {
+        *recomp_memory_u32(io_status_block) = RECOMP_STATUS_SUCCESS;
+        *recomp_memory_u32(io_status_block + 4u) = 0u;
+    }
+    kernel_return(2u, RECOMP_STATUS_SUCCESS);
+}
+
 static void bridge_nt_close(void)
 {
     kernel_return(1u, recomp_kernel_close_file(kernel_arg(1u), current_save_owner()));
@@ -2625,6 +2673,7 @@ RecompFunction recomp_kernel_file(uint32_t ordinal)
     case 187u: return bridge_nt_close;
     case 190u: return bridge_nt_create_file;
     case 196u: return bridge_nt_device_io_control_file;
+    case 198u: return bridge_nt_flush_buffers_file;
     case 200u: return bridge_nt_fs_control_file;
     case 202u: return bridge_nt_open_file;
     case 203u: return bridge_nt_open_symbolic_link_object;

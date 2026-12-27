@@ -48,6 +48,47 @@ enum {
     D3D_TRANSFORM_TEXTURE0 = 2u,
     D3D_TRANSFORM_WORLD = 6u,
 };
+#elif defined(RECOMP_PDO_USA_BINDINGS)
+/* Panzer Dragoon Orta (USA, D3D8 4928) draw adapter bindings. */
+enum {
+    D3D_DEVICE_DRAW_VERTICES_UP_ADDRESS = 0x002af010u,
+    D3D_DEVICE_DRAW_INDEXED_VERTICES_UP_ADDRESS = 0x002af170u,
+    D3D_DEVICE_DRAW_VERTICES_ADDRESS = 0x002af2b0u,
+    D3D_DEVICE_DRAW_INDEXED_VERTICES_ADDRESS = 0x002af350u,
+    D3D_DEVICE_GLOBAL = 0x002bd708u,
+    D3D_CURRENT_RENDER_TARGET_OFFSET = 0x21b4u,
+    D3D_BACK_BUFFER_OFFSET = 0x21c0u,
+    D3D_FRONT_BUFFER_OFFSET = 0x21c4u,
+    D3D_STREAM0_STRIDE = 0x002bdbb0u,
+    D3D_STREAM0_BUFFER = 0x002bdbb8u,
+    D3D_RESOURCE_DATA_OFFSET = 0x04u,
+    D3D_RESOURCE_TYPE_MASK = 0x00070000u,
+    D3D_RESOURCE_TYPE_VERTEXBUFFER = 0x00000000u,
+    D3D_VERTEX_SHADER_HANDLE_OFFSET = 0x0384u,
+    D3D_VERTEX_BLEND_SHADOW = 0x002bdb3cu,
+    D3D_TRANSFORM_BASE_OFFSET = 0x0810u,
+    D3D_TRANSFORM_STRIDE = 0x0040u,
+    D3D_TRANSFORM_VIEW = 0u,
+    D3D_TRANSFORM_PROJECTION = 1u,
+    D3D_TRANSFORM_WORLD = 6u,
+    D3D_TRANSFORM_TEXTURE0 = 2u,
+    DOA3_TEXTURE_STAGE = 0x002bd748u,
+    DOA3_TEXTURE_SAMPLER = 0x002bd718u,
+    DOA3_TEXTURE_TRANSFORM_FLAGS = 0x002bd76cu,
+    DOA3_TEXCOORD_INDEX = 0x002bd788u,
+    DOA3_FOG_ENABLE = 0x002bda88u,
+    DOA3_FOG_COLOR = 0x002bdb40u,
+    DOA3_LIGHTING = 0x002bdab0u,
+    DOA3_AMBIENT = 0x002bdae4u,
+    DOA3_POINT_STATE = 0x002bdae8u,
+    DOA3_TWO_SIDED_LIGHTING = 0x002bdb4cu,
+    DOA3_DEVICE_PIXEL_SHADER = 0x0370u,
+    DOA3_DEVICE_LIGHTS = 0x0398u,
+    DOA3_DEVICE_VIEWPORT = 0x0a90u,
+    DOA3_DEVICE_MATERIAL = 0x0ab0u,
+    DOA3_DEVICE_BASE_VERTEX = 0x001cu,
+    DOA3_DEVICE_PALETTE = 0x0b48u,
+};
 #else
 /* D3D8 3925: docs/doa3-d3d-draw.md. Japan 3.1 links 4134, which moves the
    device fields and keeps 4928's texture stage order; docs/doa3-jp-test.md. */
@@ -218,10 +259,20 @@ static uint32_t stack_argument(uint32_t entry_esp, uint32_t index)
    recomp_memory(): a draw that names an unmapped buffer must be declined,
    not turned into a runtime stop. Mirrors the runtime's cached-alias
    fallback so kseg0 pointers resolve the same way. */
+#ifdef RECOMP_PDO_USA_BINDINGS
+static const uint8_t *pdo_imm_guest_span(uint32_t address, uint32_t size);
+#endif
+
 static const uint8_t *guest_span(uint32_t address, uint32_t size)
 {
     uint64_t span_end = (uint64_t)address + size;
 
+#ifdef RECOMP_PDO_USA_BINDINGS
+    const uint8_t *imm_ptr = pdo_imm_guest_span(address, size);
+    if (imm_ptr != NULL) {
+        return imm_ptr;
+    }
+#endif
     if (size == 0u || span_end > 0x100000000u) {
         return NULL;
     }
@@ -1430,6 +1481,13 @@ static bool attach_vertex_program(uint32_t handle, uint32_t device,
         STAGE = 0x001f29b8u, SAMPLER = 0x001f2988u,
         SCENE_ADDRESS = 3u, TRANSFORM_STATE = 21u,
         OFFSET = 0xaa8u, MULTISAMPLE = 0x001f2de8u };
+#elif defined(RECOMP_PDO_USA_BINDINGS)
+    enum { PACKED = 0x114u, FLAGS = 0x10u, INSTRUCTIONS = 2u, WORDS = 3u,
+        SLOTS = 5u, CONSTANTS = 0xc58u, VIEWPORT = 0xa90u, SCALE = 0x518u,
+        DEPTH = 0x510u, RANGE = 0xaa0u, PIXEL_SHADER = 0x370u,
+        STAGE = 0x002bd748u, SAMPLER = 0x002bd718u,
+        SCENE_ADDRESS = 3u, TRANSFORM_STATE = 21u,
+        OFFSET = 0xaa8u, MULTISAMPLE = 0x002bdb78u };
 #elif defined(RECOMP_DOA3_JP_BINDINGS)
     /* 4134 CreateVertexShader (0x001DFDF0) and SetViewport (0x001DE930)
        match the 4928 layout at 4134 device offsets. */
@@ -1474,7 +1532,7 @@ static bool attach_vertex_program(uint32_t handle, uint32_t device,
     memcpy(scale, state + SCALE, sizeof scale);
     memcpy(range, state + RANGE, sizeof range);
     memcpy(&depth, state + DEPTH, sizeof depth);
-#if defined(RECOMP_DOAXBV_BINDINGS) || defined(RECOMP_DOA3_JP_BINDINGS)
+#if defined(RECOMP_DOAXBV_BINDINGS) || defined(RECOMP_DOA3_JP_BINDINGS) || defined(RECOMP_PDO_USA_BINDINGS)
     memcpy(offset, state + OFFSET, sizeof offset);
     uint32_t flags;
     memcpy(&flags, state + 8u, sizeof flags);
@@ -2254,6 +2312,10 @@ static void attach_frame_buffer_texture(uint32_t device, RecompD3dPresenterDrawC
     /* 4134 GetBackBuffer reads a pointer table that Swap rotates. */
     const uint32_t surfaces[] = {
         *recomp_memory_u32(device + 0x207cu), *recomp_memory_u32(device + 0x2080u)};
+#elif defined(RECOMP_PDO_USA_BINDINGS)
+    /* 4928 GetBackBuffer reads the pointer table at device + 0x21C0. */
+    const uint32_t surfaces[] = {
+        *recomp_memory_u32(device + 0x21c0u), *recomp_memory_u32(device + 0x21c4u)};
 #else
     const uint32_t surfaces[] = {
         device + D3D_BACK_BUFFER_OFFSET, device + D3D_FRONT_BUFFER_OFFSET};
@@ -2748,6 +2810,9 @@ static bool expand_doa3_points(uint32_t device, uint32_t stage, uint32_t stride,
    EBP = ESP - 0x74, so its return address sits at EBP + 0x78. */
 static bool doa3_street_light_draw(void)
 {
+#ifdef RECOMP_PDO_USA_BINDINGS
+    return false;
+#else
     static const uint32_t returns[] = {
         DOA3(0x001083b0u, 0x00120fc0u, 0x00121260u), DOA3(0x001083d7u, 0x00120fe7u, 0x00121287u),
         DOA3(0x001083fdu, 0x0012100eu, 0x001212aeu), DOA3(0x00108424u, 0x00121034u, 0x001212d4u),
@@ -2763,6 +2828,7 @@ static bool doa3_street_light_draw(void)
         if (caller == returns[i]) return true;
     }
     return false;
+#endif
 }
 
 static void submit_doa3_draw(uint32_t primitive, uint32_t count,
@@ -2951,11 +3017,299 @@ static void doa3_draw_vertices_up(void)
         stack_argument(esp, 2u), stack_argument(esp, 3u), NULL);
     recomp_runtime.registers.esp = esp + 20u;
 }
+
+#ifdef RECOMP_PDO_USA_BINDINGS
+static void doa3_draw_indexed_vertices_up(void)
+{
+    uint32_t esp = recomp_runtime.registers.esp;
+    uint32_t count = stack_argument(esp, 1u);
+    uint32_t index_data = stack_argument(esp, 2u);
+    const uint8_t *indices = count <= 65536u ? guest_span(index_data, count * 2u) : NULL;
+    if (indices) {
+        submit_doa3_draw(stack_argument(esp, 0u), count,
+            stack_argument(esp, 3u), stack_argument(esp, 4u),
+            (const uint16_t *)(const void *)indices);
+    } else {
+        report_decline("pdo-indices-up");
+    }
+    recomp_runtime.registers.esp = esp + 24u;
+}
+
+/* Xbox D3D8 immediate-mode Begin/SetVertexData2f/SetVertexData4f/End
+   renderer used by Panzer Dragoon Orta for 2D sprites, logos, and UI. */
+enum {
+    PDO_IMM_VB_GUEST_ADDR = 0x0eff8000u,
+    PDO_IMM_MAX_VERTS = 16384u,
+};
+
+typedef struct PdoImmVertex {
+    float pos[4];
+    float uv[2];
+    uint32_t diffuse;
+    uint32_t specular;
+} PdoImmVertex;
+
+static struct {
+    bool active;
+    uint32_t prim;
+    float uv[2];
+    uint32_t diffuse;
+    uint32_t specular;
+    uint32_t count;
+    PdoImmVertex verts[PDO_IMM_MAX_VERTS];
+    uint8_t packed[PDO_IMM_MAX_VERTS * 48u];
+} pdo_imm = { .diffuse = 0xffffffffu, .specular = 0u };
+
+static const uint8_t *pdo_imm_guest_span(uint32_t address, uint32_t size)
+{
+    if (address == PDO_IMM_VB_GUEST_ADDR && size <= sizeof pdo_imm.packed) {
+        return pdo_imm.packed;
+    }
+    return NULL;
+}
+
+static uint32_t pdo_pack_rgba(float r, float g, float b, float a)
+{
+    int ri = (int)(r * 255.0f + 0.5f);
+    int gi = (int)(g * 255.0f + 0.5f);
+    int bi = (int)(b * 255.0f + 0.5f);
+    int ai = (int)(a * 255.0f + 0.5f);
+    if (ri < 0) ri = 0; else if (ri > 255) ri = 255;
+    if (gi < 0) gi = 0; else if (gi > 255) gi = 255;
+    if (bi < 0) bi = 0; else if (bi > 255) bi = 255;
+    if (ai < 0) ai = 0; else if (ai > 255) ai = 255;
+    return ((uint32_t)ai << 24u) | ((uint32_t)ri << 16u) |
+           ((uint32_t)gi << 8u) | (uint32_t)bi;
+}
+
+static void pdo_imm_begin(void)
+{
+    uint32_t esp = recomp_runtime.registers.esp;
+    pdo_imm.prim = stack_argument(esp, 0u);
+    pdo_imm.active = true;
+    pdo_imm.count = 0u;
+    recomp_runtime.registers.esp = esp + 8u;
+}
+
+static void pdo_imm_set_vertex_data_2f(void)
+{
+    uint32_t esp = recomp_runtime.registers.esp;
+    int32_t reg = (int32_t)stack_argument(esp, 0u);
+    uint32_t u0 = stack_argument(esp, 1u);
+    uint32_t u1 = stack_argument(esp, 2u);
+    float f0, f1;
+    memcpy(&f0, &u0, 4u);
+    memcpy(&f1, &u1, 4u);
+    if (reg == 9) {
+        pdo_imm.uv[0] = f0;
+        pdo_imm.uv[1] = f1;
+    } else if (reg == -1 || reg == 0) {
+        if (pdo_imm.active && pdo_imm.count < PDO_IMM_MAX_VERTS) {
+            PdoImmVertex *v = &pdo_imm.verts[pdo_imm.count++];
+            v->pos[0] = f0; v->pos[1] = f1; v->pos[2] = 0.0f; v->pos[3] = 1.0f;
+            v->uv[0] = pdo_imm.uv[0]; v->uv[1] = pdo_imm.uv[1];
+            v->diffuse = pdo_imm.diffuse;
+            v->specular = pdo_imm.specular;
+        }
+    }
+    recomp_runtime.registers.esp = esp + 16u;
+}
+
+static void pdo_imm_set_vertex_data_4f(void)
+{
+    uint32_t esp = recomp_runtime.registers.esp;
+    int32_t reg = (int32_t)stack_argument(esp, 0u);
+    uint32_t u0 = stack_argument(esp, 1u);
+    uint32_t u1 = stack_argument(esp, 2u);
+    uint32_t u2 = stack_argument(esp, 3u);
+    uint32_t u3 = stack_argument(esp, 4u);
+    float f0, f1, f2, f3;
+    memcpy(&f0, &u0, 4u);
+    memcpy(&f1, &u1, 4u);
+    memcpy(&f2, &u2, 4u);
+    memcpy(&f3, &u3, 4u);
+    if (reg == 3) {
+        pdo_imm.diffuse = pdo_pack_rgba(f0, f1, f2, f3);
+    } else if (reg == 4) {
+        pdo_imm.specular = pdo_pack_rgba(f0, f1, f2, f3);
+    } else if (reg == 9) {
+        pdo_imm.uv[0] = f0;
+        pdo_imm.uv[1] = f1;
+    } else if (reg == -1 || reg == 0) {
+        if (pdo_imm.active && pdo_imm.count < PDO_IMM_MAX_VERTS) {
+            PdoImmVertex *v = &pdo_imm.verts[pdo_imm.count++];
+            v->pos[0] = f0; v->pos[1] = f1; v->pos[2] = f2; v->pos[3] = f3;
+            v->uv[0] = pdo_imm.uv[0]; v->uv[1] = pdo_imm.uv[1];
+            v->diffuse = pdo_imm.diffuse;
+            v->specular = pdo_imm.specular;
+        }
+    }
+    recomp_runtime.registers.esp = esp + 24u;
+}
+
+static void pdo_emit_packed_vertex(uint8_t **dst, uint32_t fvf, const PdoImmVertex *v)
+{
+    uint8_t *p = *dst;
+    uint32_t pos_type = fvf & 0x00eu;
+    if (pos_type == 0x004u) {
+        memcpy(p, v->pos, 16u); p += 16u;
+    } else {
+        memcpy(p, v->pos, 12u); p += 12u;
+    }
+    if (fvf & 0x040u) { memcpy(p, &v->diffuse, 4u); p += 4u; }
+    if (fvf & 0x080u) { memcpy(p, &v->specular, 4u); p += 4u; }
+    uint32_t tex_count = (fvf >> 8u) & 0xfu;
+    for (uint32_t t = 0u; t < tex_count; ++t) {
+        memcpy(p, v->uv, 8u); p += 8u;
+    }
+    *dst = p;
+}
+
+static void pdo_imm_end(void)
+{
+    uint32_t esp = recomp_runtime.registers.esp;
+    pdo_imm.active = false;
+    if (pdo_imm.count > 0u) {
+        uint32_t device = *recomp_memory_u32(D3D_DEVICE_GLOBAL);
+        uint32_t fvf = device ? *recomp_memory_u32(device + D3D_VERTEX_SHADER_HANDLE_OFFSET) : 0x1c4u;
+        if ((fvf & 1u) != 0u || fvf == 0u) fvf = 0x1c4u;
+        uint8_t *dst = pdo_imm.packed;
+        uint32_t out_prim = pdo_imm.prim;
+        uint32_t out_count = 0u;
+        if (pdo_imm.prim == 8u) { /* D3DPT_QUADLIST -> TRIANGLELIST */
+            out_prim = RECOMP_D3D_PT_TRIANGLELIST;
+            uint32_t quads = pdo_imm.count / 4u;
+            for (uint32_t q = 0u; q < quads && out_count + 6u <= PDO_IMM_MAX_VERTS; ++q) {
+                const PdoImmVertex *v = &pdo_imm.verts[q * 4u];
+                pdo_emit_packed_vertex(&dst, fvf, &v[0]);
+                pdo_emit_packed_vertex(&dst, fvf, &v[1]);
+                pdo_emit_packed_vertex(&dst, fvf, &v[2]);
+                pdo_emit_packed_vertex(&dst, fvf, &v[0]);
+                pdo_emit_packed_vertex(&dst, fvf, &v[2]);
+                pdo_emit_packed_vertex(&dst, fvf, &v[3]);
+                out_count += 6u;
+            }
+        } else {
+            for (uint32_t i = 0u; i < pdo_imm.count; ++i) {
+                pdo_emit_packed_vertex(&dst, fvf, &pdo_imm.verts[i]);
+                ++out_count;
+            }
+        }
+        if (out_count > 0u) {
+            uint32_t stride = (uint32_t)((dst - pdo_imm.packed) / out_count);
+            submit_doa3_draw(out_prim, out_count, PDO_IMM_VB_GUEST_ADDR, stride, NULL);
+        }
+    }
+    pdo_imm.count = 0u;
+    recomp_runtime.registers.esp = esp + 4u;
+}
+
+/* Panzer Dragoon Orta IMusashiGraphics inline-array pushbuffer draw hooks:
+   0x00279D30 (vtable +0x1EC): BeginInline(this, prim, max_verts, extra_words)
+   0x00279E10 (vtable +0x1F0): AllocInlineVertices(this, vert_count) -> guest ptr
+   0x00279E50 (vtable +0x1F4): EndInline(this) */
+static struct {
+    bool active;
+    uint32_t prim;
+    uint32_t stride;
+    uint32_t buf_base;
+    uint32_t buf_size;
+    uint32_t byte_cursor;
+    uint32_t vert_count;
+} pdo_inline;
+
+static void pdo_inline_begin(void)
+{
+    uint32_t esp = recomp_runtime.registers.esp;
+    uint32_t self = stack_argument(esp, 0u);
+    uint32_t prim = stack_argument(esp, 1u);
+    uint32_t device = *recomp_memory_u32(D3D_DEVICE_GLOBAL);
+    uint32_t push_base = device ? *recomp_memory_u32(device + 0x24u) : 0u;
+    uint32_t push_end = device ? *recomp_memory_u32(device + 0x28u) : 0u;
+
+    pdo_inline.active = (push_base != 0u && push_end > push_base);
+    pdo_inline.prim = prim;
+    pdo_inline.stride = self ? *recomp_memory_u32(self + 0x6cu) : 0u;
+    pdo_inline.buf_base = push_base;
+    pdo_inline.buf_size = (push_end > push_base) ? (push_end - push_base) : 0u;
+    pdo_inline.byte_cursor = 0u;
+    pdo_inline.vert_count = 0u;
+    recomp_runtime.registers.eax = 0u;
+    recomp_runtime.registers.esp = esp + 20u;
+}
+
+static void pdo_inline_alloc(void)
+{
+    uint32_t esp = recomp_runtime.registers.esp;
+    uint32_t count = stack_argument(esp, 1u);
+    uint32_t bytes = count * pdo_inline.stride;
+    uint32_t ptr = pdo_inline.buf_base;
+
+    if (pdo_inline.active && pdo_inline.byte_cursor + bytes <= pdo_inline.buf_size) {
+        ptr = pdo_inline.buf_base + pdo_inline.byte_cursor;
+        pdo_inline.byte_cursor += bytes;
+        pdo_inline.vert_count += count;
+    }
+    recomp_runtime.registers.eax = ptr;
+    recomp_runtime.registers.esp = esp + 12u;
+}
+
+static void pdo_inline_end(void)
+{
+    uint32_t esp = recomp_runtime.registers.esp;
+    if (pdo_inline.active && pdo_inline.vert_count > 0u && pdo_inline.stride > 0u) {
+        if (pdo_inline.prim == 8u) { /* D3DPT_QUADLIST -> TRIANGLELIST */
+            const uint8_t *src = guest_span(pdo_inline.buf_base, pdo_inline.byte_cursor);
+            uint32_t s = pdo_inline.stride;
+            uint32_t quads = pdo_inline.vert_count / 4u;
+            uint32_t max_quads = (uint32_t)(sizeof pdo_imm.packed / (6u * s));
+            if (quads > max_quads) quads = max_quads;
+            if (src != NULL && quads > 0u) {
+                uint8_t *dst = pdo_imm.packed;
+                for (uint32_t q = 0u; q < quads; ++q) {
+                    const uint8_t *v = src + q * 4u * s;
+                    memcpy(dst, v + 0u * s, s); dst += s;
+                    memcpy(dst, v + 1u * s, s); dst += s;
+                    memcpy(dst, v + 2u * s, s); dst += s;
+                    memcpy(dst, v + 0u * s, s); dst += s;
+                    memcpy(dst, v + 2u * s, s); dst += s;
+                    memcpy(dst, v + 3u * s, s); dst += s;
+                }
+                submit_doa3_draw(RECOMP_D3D_PT_TRIANGLELIST, quads * 6u,
+                    PDO_IMM_VB_GUEST_ADDR, s, NULL);
+            }
+        } else {
+            submit_doa3_draw(pdo_inline.prim, pdo_inline.vert_count,
+                pdo_inline.buf_base, pdo_inline.stride, NULL);
+        }
+    }
+    pdo_inline.active = false;
+    pdo_inline.vert_count = 0u;
+    pdo_inline.byte_cursor = 0u;
+    recomp_runtime.registers.eax = 0u;
+    recomp_runtime.registers.esp = esp + 8u;
+}
+#endif
 #endif
 
 RecompFunction recomp_d3d_draw_lookup_manual(uint32_t guest_address)
 {
-#ifndef RECOMP_DOAXBV_BINDINGS
+#ifdef RECOMP_PDO_USA_BINDINGS
+    switch (guest_address) {
+    case D3D_DEVICE_DRAW_VERTICES_UP_ADDRESS: return doa3_draw_vertices_up;
+    case D3D_DEVICE_DRAW_INDEXED_VERTICES_UP_ADDRESS: return doa3_draw_indexed_vertices_up;
+    case D3D_DEVICE_DRAW_VERTICES_ADDRESS: return doa3_draw_vertices;
+    case D3D_DEVICE_DRAW_INDEXED_VERTICES_ADDRESS: return doa3_draw_indexed_vertices;
+    case 0x002af5c0u: return pdo_imm_set_vertex_data_2f;
+    case 0x002af600u: return pdo_imm_set_vertex_data_4f;
+    case 0x002af660u: return pdo_imm_begin;
+    case 0x002af6a0u: return pdo_imm_end;
+    case 0x00279d30u: return pdo_inline_begin;
+    case 0x00279e10u: return pdo_inline_alloc;
+    case 0x00279e50u: return pdo_inline_end;
+    default: return NULL;
+    }
+#elif !defined(RECOMP_DOAXBV_BINDINGS)
     switch (guest_address) {
     case 0x001b3760u: return doa3_draw_vertices_up;
     case 0x001b38a0u: return doa3_draw_vertices;

@@ -5,6 +5,19 @@
    (0x001B94F0) stays generated: it allocates the context and push buffer and
    builds the frame buffers. These replace only what it does to the GPU. */
 enum {
+#ifdef RECOMP_PDO_USA_BINDINGS
+    /* Panzer Dragoon Orta (USA, D3D8 4928) miniport + CDevice::KickOff. */
+    KICK_OFF = 0x002b2f10u,
+    MINIPORT_INIT = 0x002b687du,
+    MINIPORT_CREATE_CHANNEL = 0x002b62f3u,
+    MINIPORT_BIND_OBJECT = 0x002b6356u,
+    MINIPORT_CREATE_DMA_OBJECT = 0x002b656bu,
+    MINIPORT_CREATE_GRAPHICS_OBJECT = 0x002b663au,
+    MINIPORT_SET_MODE = 0x002b6c8fu,
+    MINIPORT_SET_TILE = 0x002b69dfu,
+    MINIPORT_CLEAR_TILE = 0x002b6bcdu,
+    FLUSH_PUSHER = 0x00000000u,
+#else
     KICK_OFF = 0x001b88c0u,              /* CDevice::KickOff, thiscall */
     MINIPORT_INIT = 0x001bb770u,         /* thiscall */
     MINIPORT_CREATE_CHANNEL = 0x001bb1f3u,       /* thiscall, 5 args */
@@ -15,13 +28,26 @@ enum {
     MINIPORT_SET_TILE = 0x001bb8a8u,             /* thiscall, 7 args */
     MINIPORT_CLEAR_TILE = 0x001bba96u,           /* thiscall, 2 args */
     FLUSH_PUSHER = 0x001b8890u,  /* PFIFO flush and spin, no args */
+#endif
 
     GPU_REGISTER_BASE = 0xfd000000u,
     CHANNEL_SIZE = 0x80u,
     CHANNEL_DMA_PUT = 0x40u,
     CHANNEL_DMA_GET = 0x44u,
 
-#ifdef RECOMP_DOA3_JP_BINDINGS
+#if defined(RECOMP_PDO_USA_BINDINGS)
+    /* D3D8 4928 (Panzer Dragoon Orta USA) CDevice offsets from 0x002B2F10. */
+    DEVICE_PUT = 0x0000u,
+    DEVICE_FLAGS = 0x0008u,
+    DEVICE_KICKED_PUT = 0x002cu,
+    DEVICE_FENCE = 0x0030u,
+    DEVICE_FENCE_RECORDS = 0x0050u,
+    DEVICE_CONTEXT = 0x0034u,
+    DEVICE_ALTERNATE_PUT = 0x035cu,
+    DEVICE_FLIPS_DONE = 0x25b0u,
+    DEVICE_CHANNEL = 0x23bcu,
+    DEVICE_FRAME_COUNTER = 0x2c14u,
+#elif defined(RECOMP_DOA3_JP_BINDINGS)
     /* D3D8 4134 (Japan 3.1) CDevice, from CDevice::KickOff and D3D_SetFence;
        see docs/doa3-jp-test.md. */
     DEVICE_PUT = 0x0000u,
@@ -139,7 +165,11 @@ static void bind_object(void)
 
 static void set_mode(void)
 {
+#ifdef RECOMP_PDO_USA_BINDINGS
+    kernel_return(0u, 1u);
+#else
     kernel_return(7u, 1u);
+#endif
 }
 
 /* Tiles only change how the GPU addresses memory; there is no GPU. */

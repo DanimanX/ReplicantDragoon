@@ -26,11 +26,16 @@ uint32_t recomp_kernel_av_send_tv_encoder_option(
     uint32_t result)
 {
     (void)register_base;
-    (void)option;
     (void)parameter;
 
     if (result != 0u) {
-        *recomp_memory_u32(result) = 0u;
+        if (option == 6u) {
+            /* AV_QUERY_AV_CAPABILITIES: NTSC-M (0x01) + 60Hz (0x00400000) +
+               Widescreen (0x00010000) + HDTV 480p (0x00020000). */
+            *recomp_memory_u32(result) = 0x00430101u;
+        } else {
+            *recomp_memory_u32(result) = 0u;
+        }
     }
     return 0u;
 }

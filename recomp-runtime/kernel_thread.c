@@ -494,7 +494,15 @@ static uint32_t wait_objects(uint32_t count, const uint32_t *objects,
     thread->alertable = alertable;
     thread->deadline = wait_deadline(timeout);
     thread->waiting = true;
-    if (!thread_ready(thread)) schedule();
+    if (!thread_ready(thread)) {
+        schedule();
+    } else if (thread->wait_result == THREAD_STATUS_TIMEOUT) {
+        /* A zero-timeout poll in a background thread must yield cooperatively
+           so the main thread is not starved. */
+        uint32_t timed_out = thread->wait_result;
+        schedule();
+        return timed_out;
+    }
     uint32_t result = thread->wait_result;
     if (result == THREAD_STATUS_USER_APC) (void)deliver_user_apcs();
     return result;
@@ -826,6 +834,53 @@ static void bridge_ke_resume_thread(void)
     preempt_higher_priority();
 }
 
+static void bridge_nt_clear_event(void)
+{
+    uint32_t handle = kernel_arg(1u);
+    SyntheticEvent *event = find_event(handle);
+
+    if (event != NULL) {
+        *recomp_memory_u32(event->object + 4u) = 0u;
+    }
+    kernel_return(1u, event == NULL ? THREAD_STATUS_INVALID_HANDLE : THREAD_STATUS_SUCCESS);
+}
+
+static void bridge_nt_create_mutant(void)
+{
+    uint32_t handle_pointer = kernel_arg(1u);
+    uint32_t initial_owner = kernel_arg(3u);
+    SyntheticEvent *event;
+
+    if (handle_pointer == 0u) {
+        kernel_return(3u, THREAD_STATUS_INVALID_PARAMETER);
+        return;
+    }
+    /* Synchronization object: signaled when unowned, auto-resets on wait. */
+    event = create_event(1u, initial_owner ? 0u : 1u);
+    if (event == NULL) {
+        kernel_return(3u, THREAD_STATUS_INVALID_PARAMETER);
+        return;
+    }
+    *recomp_memory_u32(handle_pointer) = event->handle;
+    kernel_return(3u, THREAD_STATUS_SUCCESS);
+}
+
+static void bridge_nt_release_mutant(void)
+{
+    uint32_t handle = kernel_arg(1u);
+    uint32_t previous_pointer = kernel_arg(2u);
+    SyntheticEvent *event = find_event(handle);
+    uint32_t previous = event == NULL ? 0u : *recomp_memory_u32(event->object + 4u);
+
+    if (event != NULL) {
+        *recomp_memory_u32(event->object + 4u) = 1u;
+    }
+    if (previous_pointer != 0u) {
+        *recomp_memory_u32(previous_pointer) = previous;
+    }
+    kernel_return(2u, event == NULL ? THREAD_STATUS_INVALID_HANDLE : THREAD_STATUS_SUCCESS);
+}
+
 static void bridge_nt_set_event(void)
 {
     uint32_t handle = kernel_arg(1u);
@@ -1015,7 +1070,10 @@ RecompFunction recomp_kernel_thread(uint32_t ordinal)
     case 151u: return bridge_ke_stall_execution_processor;
     case 158u: return bridge_ke_wait_for_multiple_objects;
     case 159u: return bridge_ke_wait_for_single_object;
+    case 186u: return bridge_nt_clear_event;
     case 189u: return bridge_nt_create_event;
+    case 192u: return bridge_nt_create_mutant;
+    case 221u: return bridge_nt_release_mutant;
     case 224u: return bridge_nt_resume_thread;
     case 225u: return bridge_nt_set_event;
     case 231u: return bridge_nt_suspend_thread;
