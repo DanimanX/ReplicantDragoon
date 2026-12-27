@@ -9,11 +9,9 @@ across **Windows x64**, **macOS ARM64 (Metal)**, **Linux x86_64**, and
 
 ## Custody & BYOD Boundary
 
-- **Zero copyrighted game data** (`*.iso`, `*.xiso`, `*.xbe`, `*.mdb`, `*.txb`,
-  `*.pwv`, `*.sfd`, `*.wma`, `*.wav`, or lifted `recomp_XXXX.c` chunks) may ever
-  enter Git or any GitHub Release archive.
-- All user-owned disc extractions, saves (`.recomp-storage`), and lifted C
-  sources live strictly under `private/` (ignored by `.gitignore`).
+- Keep raw copyrighted game disc data (`*.iso`, `*.xiso`, `*.xbe`, `*.mdb`,
+  `*.txb`, `*.pwv`, `*.sfd`, `*.wma`, `*.wav`) and user saves
+  (`.recomp-storage`) out of Git under `private/` (ignored by `.gitignore`).
 
 ## Architecture
 
