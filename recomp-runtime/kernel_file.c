@@ -2231,6 +2231,11 @@ static void bridge_nt_write_file(void)
         abort();
     }
 
+    if (kernel_arg(3u) != 0u && (status & 0xc0000000u) != 0xc0000000u) {
+        recomp_kernel_queue_user_apc(
+            kernel_arg(3u), kernel_arg(4u), io_status_block);
+    }
+
     kernel_return(8u, status);
 }
 

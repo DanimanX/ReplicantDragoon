@@ -84,6 +84,7 @@ typedef struct KernelThreadState {
     bool scheduler_started;
     SyntheticEvent events[MAX_EVENTS];
     uint32_t next_event_handle;
+    uint32_t next_thread_handle;
     /* Timers armed with a DPC. Their DPC is queued at expiry, which the DPC
        drain and the idle scheduler poll; nothing raises a clock interrupt. */
     uint32_t armed_timers[MAX_EVENTS];
@@ -92,6 +93,7 @@ typedef struct KernelThreadState {
 static KernelThreadState sched = {
     .threads = {{.handle = 1u, .object = XBOX_STARTUP_THREAD_OBJECT, .priority = 8}},
     .next_event_handle = 0xbee20000u,
+    .next_thread_handle = 0xbee10000u,
 };
 
 uint32_t recomp_kernel_current_thread_id(void)
@@ -185,6 +187,7 @@ void recomp_kernel_thread_reset(void)
     memset(&sched, 0, sizeof sched);
     sched.threads[0] = (GuestThread){.handle = 1u, .object = XBOX_STARTUP_THREAD_OBJECT, .priority = 8};
     sched.next_event_handle = 0xbee20000u;
+    sched.next_thread_handle = 0xbee10000u;
 }
 
 const RecompSyncTestModule recomp_kernel_thread_module = {"threads", sizeof sched,
@@ -526,6 +529,7 @@ static void exit_thread(uint32_t status)
             thread->handle, status);
     thread->exited = true;
     thread->apc_count = 0u;
+    *recomp_memory_u32(thread->object + 0x120u) = status;
     *recomp_memory_u32(thread->object + DISPATCHER_SIGNAL_STATE) = 1u;
     schedule();
     recomp_stop(2, "thread:resumed-after-exit");
@@ -536,6 +540,19 @@ static VOID WINAPI thread_entry(void *parameter)
     GuestThread *thread = parameter;
     fprintf(stderr, "recomp thread: start handle=0x%08x entry=0x%08x\n",
             thread->handle, thread->entry);
+    /* CRI Middleware's THREAD_PRIORITY_IDLE spin-counter (PDO USA 0x00233CB0)
+       loops on MEM32(0x485B28)++ without yielding, assuming preemptive
+       scheduling. Run its exact semantics cooperatively so higher-priority
+       fibers run and CRI shutdown completes cleanly. */
+    if (thread->entry == 0x0022d5e6u &&
+        *recomp_memory_u32(thread->registers.esp + 4u) == 0x00233cb0u) {
+        while (*recomp_memory_u32(0x00485b40u) == 0u) {
+            *recomp_memory_u32(0x00485b28u) += 1u;
+            recomp_kernel_wait_for_vblank(interrupt_time() * 100ull + 5000000ull);
+        }
+        *recomp_memory_u32(0x00485b44u) = 1u;
+        exit_thread(0xf0000001u);
+    }
     recomp_dispatch_indirect_site(thread->entry,
         thread->registers.esp + 12u, __FILE__, __LINE__);
     exit_thread(recomp_runtime.registers.eax);
@@ -561,6 +578,26 @@ static void bridge_ps_create_system_thread_ex(void)
     for (unsigned i = 1u; i < MAX_THREADS; ++i) {
         if (sched.threads[i].handle == 0u) { thread = &sched.threads[i]; break; }
     }
+    if (thread == NULL) {
+        /* Reclaim an exited worker slot when a title churns short-lived threads
+           (e.g., Panzer Dragoon Orta's background z:\ file-cache workers). */
+        void *running = recomp_native_fiber_current();
+        for (unsigned i = 1u; i < MAX_THREADS; ++i) {
+            if (i == sched.current_thread || !sched.threads[i].exited) continue;
+            GuestThread *candidate = &sched.threads[i];
+            if (candidate->native_fiber != NULL &&
+                candidate->native_fiber != running &&
+                recomp_native_fiber_owns_stack(candidate->native_fiber)) {
+                recomp_native_fiber_delete(candidate->native_fiber);
+            }
+            if (candidate->object != 0u) {
+                xbox_HeapFree(candidate->object);
+            }
+            memset(candidate, 0, sizeof *candidate);
+            thread = candidate;
+            break;
+        }
+    }
     if (thread == NULL) recomp_stop(2, "thread:capacity");
     if (stack_size < 0x4000u) stack_size = 0x4000u;
     stack_size = (stack_size + 0xfffu) & ~0xfffu;
@@ -570,7 +607,9 @@ static void bridge_ps_create_system_thread_ex(void)
         return;
     }
     recomp_guest_memset(allocation, 0, stack_size + tls_size + extension + 0x204u);
-    thread->handle = 0xbee10000u + (uint32_t)(thread - sched.threads - 1u) * 4u;
+    if (sched.next_thread_handle == 0u) sched.next_thread_handle = 0xbee10000u;
+    thread->handle = sched.next_thread_handle;
+    sched.next_thread_handle += 4u;
     thread->object = allocation;
     uint32_t stack_base = allocation + 0x200u + extension;
     uint32_t tls_slot = stack_base + stack_size;
@@ -984,6 +1023,13 @@ static void bridge_ob_reference_object_by_handle(void)
     uint32_t object = wait_object(handle, true);
     if (object_pointer != 0u) *recomp_memory_u32(object_pointer) = object;
     kernel_return(3u, object == 0u ? THREAD_STATUS_INVALID_HANDLE : THREAD_STATUS_SUCCESS);
+    /* Cooperative yield when polling another live thread (e.g. GetExitCodeThread
+       spin-wait during CRI Sofdec shutdown) so the target thread can run and exit. */
+    GuestThread *target = find_thread(handle);
+    if (target != NULL && !target->exited &&
+        target != &sched.threads[sched.current_thread]) {
+        schedule();
+    }
 }
 
 /* ObfDereferenceObject is fastcall: the object arrives in ECX. */
