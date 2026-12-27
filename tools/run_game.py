@@ -50,7 +50,7 @@ def main():
     if args.perf:
         env["RECOMP_PERF_COUNTER"] = "1"
 
-    cmd = [str(runner), str(xbe), "--disc-root", str(play_disc), *extra]
+    cmd = [str(runner), "--xbe", str(xbe), *extra]
     return subprocess.call(cmd, env=env)
 
 
