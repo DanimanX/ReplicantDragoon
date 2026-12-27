@@ -70,8 +70,9 @@ jobs:
           FILES="dist/ReplicantDragoon-Windows-x64.zip dist/ReplicantDragoon-Windows-x64.zip.sha256"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" $FILES --clobber
+            gh release edit "$TAG" --draft=false --latest
           else
             gh release create "$TAG" $FILES \
-              --title "ReplicantDragoon $TAG (Windows x64, macOS ARM64, Linux)" \
+              --title "ReplicantDragoon $TAG (Windows, macOS, Linux, Android, Nintendo Switch)" \
               --generate-notes --latest
           fi

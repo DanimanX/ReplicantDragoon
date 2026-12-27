@@ -76,6 +76,7 @@ jobs:
           FILES="dist/ReplicantDragoon-${VER}-android-arm64.apk dist/ReplicantDragoon-${VER}-android-arm64.apk.sha256"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" $FILES --clobber
+            gh release edit "$TAG" --draft=false --latest
           else
             gh release create "$TAG" $FILES \
               --title "ReplicantDragoon $TAG (Windows, macOS, Linux, Android, Nintendo Switch)" \
