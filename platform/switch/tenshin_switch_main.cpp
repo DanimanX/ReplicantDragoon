@@ -215,7 +215,7 @@ int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
 
-    const std::string app_root = "sdmc:/switch/ProjectTenshin";
+    const std::string app_root = "sdmc:/switch/ReplicantDragoon";
     const std::string disc_dir = app_root + "/disc";
     const std::string tmp_dir = app_root + "/tmp";
     const std::string settings_path = app_root + "/launcher.json";
@@ -268,7 +268,7 @@ int main(int argc, char **argv) {
             }
         }
         if (!xbe.empty()) {
-            std::vector<std::string> owned = {"doa3_switch", "--xbe", xbe};
+            std::vector<std::string> owned = {"replicantdragoon_switch", "--xbe", xbe};
             std::vector<char *> cargv;
             for (auto &a : owned) cargv.push_back(a.data());
             cargv.push_back(nullptr);
@@ -290,7 +290,7 @@ int main(int argc, char **argv) {
     SDL_Texture *sdl_tex = nullptr;
     if (!vk_active) {
         if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) == 0) {
-            sdl_win = SDL_CreateWindow("ProjectTenshin", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+            sdl_win = SDL_CreateWindow("ReplicantDragoon", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                        kFbW, kFbH, SDL_WINDOW_FULLSCREEN);
             if (sdl_win) sdl_ren = SDL_CreateRenderer(sdl_win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
             if (sdl_ren) sdl_tex = SDL_CreateTexture(sdl_ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, kFbW, kFbH);
@@ -318,7 +318,7 @@ int main(int argc, char **argv) {
         test_ms = 0.0;
 #else
         const auto t0 = std::chrono::steady_clock::now();
-        char arg0[] = "ProjectTenshin.nro";
+        char arg0[] = "ReplicantDragoon.nro";
         char *targv[] = {arg0, nullptr};
         const int rc = recomp_runtime_test_entry(1, targv);
         const auto t1 = std::chrono::steady_clock::now();

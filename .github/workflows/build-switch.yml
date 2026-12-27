@@ -41,7 +41,6 @@ jobs:
           docker run --rm -e "TENSHIN_VERSION=$VER" -v "$PWD:/w" -w /w devkitpro/devkita64:latest bash -lc '
             set -e
             platform/switch/make_nro.sh dist
-            mv "dist/ProjectTenshin-${TENSHIN_VERSION}-switch.zip" "dist/ReplicantDragoon-${TENSHIN_VERSION}-switch.zip"
             (cd dist && sha256sum "ReplicantDragoon-${TENSHIN_VERSION}-switch.zip" > "ReplicantDragoon-${TENSHIN_VERSION}-switch.zip.sha256")
             ls -lh dist/*-switch.zip*
           '

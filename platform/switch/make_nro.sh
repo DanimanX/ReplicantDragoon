@@ -17,7 +17,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 OUT="$(mkdir -p "${1:-dist}" && cd "${1:-dist}" && pwd)"
-VERSION="${TENSHIN_VERSION:-1.3.6}"
+VERSION="${TENSHIN_VERSION:-1.1.0}"
 VERSION="${VERSION#v}"
 
 DEVKITPRO="${DEVKITPRO:-/opt/devkitpro}"
@@ -57,7 +57,7 @@ if [ ! -f "$VULKAN_HEADERS_DIR/vulkan/vulkan.h" ]; then
 fi
 
 # 3. Configure & build Switch ELF with devkitA64 + Turbo Switch Vulkan
-echo "[3/4] Building ProjectTenshin for Nintendo Switch (devkitA64 + Turbo Switch Vulkan)..."
+echo "[3/4] Building ReplicantDragoon for Nintendo Switch (devkitA64 + Turbo Switch Vulkan)..."
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
 CMAKE_EXTRA=()
@@ -67,6 +67,7 @@ if [ -n "${RECOMP_PROGRAM_DIR:-}" ] && [ -n "${RECOMP_PROGRAM_MANIFEST_SHA256:-}
     "-DRECOMP_PROGRAM_DIR=$ROOT/${RECOMP_PROGRAM_DIR}"
     "-DRECOMP_PROGRAM_MANIFEST_SHA256=${RECOMP_PROGRAM_MANIFEST_SHA256}"
     "-DRECOMP_PROGRAM_EBP_EXPECTED=${RECOMP_PROGRAM_EBP_EXPECTED:-0}"
+    "-DRECOMP_PDO_USA=${RECOMP_PDO_USA:-ON}"
     "-DRECOMP_DOA3_JP=${RECOMP_DOA3_JP:-OFF}"
     "-DRECOMP_DOA3_EUR=${RECOMP_DOA3_EUR:-OFF}"
     "-DRECOMP_NETPLAY_VERSION=switch-${VERSION}"
@@ -77,6 +78,7 @@ cmake -S "$ROOT/recomp-runtime" -B "$B" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
   -DCMAKE_BUILD_TYPE=Release \
   -DRECOMP_APP_VERSION="$VERSION" \
+  -DRECOMP_PDO_USA="${RECOMP_PDO_USA:-ON}" \
   -DRECOMP_SWITCH_VULKAN=ON \
   -DRECOMP_TURBO_VULKAN_DIR="$TURBO_VK_DIR" \
   -DRECOMP_VULKAN_HEADERS_DIR="$VULKAN_HEADERS_DIR" \
@@ -98,12 +100,14 @@ echo "Verifying Turbo Switch Vulkan and AArch64 fiber symbols in ELF:"
   | grep -E "vkCreateViSurfaceNN|recomp_fiber_switch|nvk_" | head -n 15 || true
 
 # 4. Package NACP + Icon + NRO + ZIP
-echo "[4/4] Creating ProjectTenshin.nro and Switch release zip..."
-NACP="$B/ProjectTenshin.nacp"
-"$DEVKITPRO/tools/bin/nacptool" --create "ProjectTenshin" "DanimanX" "$VERSION" "$NACP"
+echo "[4/4] Creating ReplicantDragoon.nro and Switch release zip..."
+NACP="$B/ReplicantDragoon.nacp"
+"$DEVKITPRO/tools/bin/nacptool" --create "ReplicantDragoon" "DanimanX" "$VERSION" "$NACP"
 
 ICON="$DEVKITPRO/libnx/default_icon.jpg"
-if [ -f "$ROOT/assets/icon/icon.png" ] && command -v python3 >/dev/null 2>&1; then
+if [ -f "$HERE/icon.jpg" ]; then
+  ICON="$HERE/icon.jpg"
+elif [ -f "$ROOT/assets/icon/icon.png" ] && command -v python3 >/dev/null 2>&1; then
   if python3 -c "from PIL import Image; im=Image.open('$ROOT/assets/icon/icon.png').convert('RGB').resize((256,256)); im.save('$B/icon.jpg','JPEG',quality=92)" 2>/dev/null; then
     ICON="$B/icon.jpg"
   fi
@@ -115,22 +119,22 @@ cp "$ELF" "$STRIPPED"
 
 P="$B/pkg"
 rm -rf "$P"
-mkdir -p "$P/switch/ProjectTenshin/disc" "$P/switch/ProjectTenshin/saves" "$P/switch/ProjectTenshin/licenses"
-"$DEVKITPRO/tools/bin/elf2nro" "$STRIPPED" "$P/switch/ProjectTenshin/ProjectTenshin.nro" \
+mkdir -p "$P/switch/ReplicantDragoon/disc" "$P/switch/ReplicantDragoon/saves" "$P/switch/ReplicantDragoon/licenses"
+"$DEVKITPRO/tools/bin/elf2nro" "$STRIPPED" "$P/switch/ReplicantDragoon/ReplicantDragoon.nro" \
   --nacp="$NACP" \
   --icon="$ICON"
 
-cp "$HERE/README.txt" "$P/switch/ProjectTenshin/README.txt"
-cp "$ROOT/LICENSE" "$P/switch/ProjectTenshin/licenses/ProjectTenshin-GPL3.txt"
-cp "$ROOT/NOTICE" "$P/switch/ProjectTenshin/licenses/NOTICE.txt"
-cp "$TURBO_VK_DIR/THIRD_PARTY_NOTICES.md" "$P/switch/ProjectTenshin/licenses/TURBO_VULKAN_NOTICES.md" 2>/dev/null || true
+cp "$HERE/README.txt" "$P/switch/ReplicantDragoon/README.txt"
+cp "$ROOT/LICENSE" "$P/switch/ReplicantDragoon/licenses/ReplicantDragoon-LICENSE.txt"
+cp "$ROOT/NOTICE" "$P/switch/ReplicantDragoon/licenses/NOTICE.txt" 2>/dev/null || true
+cp "$TURBO_VK_DIR/THIRD_PARTY_NOTICES.md" "$P/switch/ReplicantDragoon/licenses/TURBO_VULKAN_NOTICES.md" 2>/dev/null || true
 printf 'Place your legal extracted Panzer Dragoon Orta Xbox disc (default.xbe + data) here.\n' \
-  > "$P/switch/ProjectTenshin/disc/PUT_YOUR_DISC_HERE.txt"
+  > "$P/switch/ReplicantDragoon/disc/PUT_YOUR_DISC_HERE.txt"
 
-ZIP_OUT="$OUT/ProjectTenshin-${VERSION}-switch.zip"
+ZIP_OUT="$OUT/ReplicantDragoon-${VERSION}-switch.zip"
 rm -f "$ZIP_OUT"
 (cd "$P" && if command -v zip >/dev/null 2>&1; then zip -qr "$ZIP_OUT" switch;
-            else python3 -c "import shutil; shutil.make_archive('$OUT/ProjectTenshin-${VERSION}-switch', 'zip', '.', 'switch')"; fi)
+            else python3 -c "import shutil; shutil.make_archive('$OUT/ReplicantDragoon-${VERSION}-switch', 'zip', '.', 'switch')"; fi)
 
-ls -lh "$P/switch/ProjectTenshin/ProjectTenshin.nro" "$ZIP_OUT"
+ls -lh "$P/switch/ReplicantDragoon/ReplicantDragoon.nro" "$ZIP_OUT"
 echo "$ZIP_OUT"

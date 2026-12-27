@@ -13,11 +13,11 @@ files or ROM-derived code.
 
 Installation (Atmosphere / Homebrew Menu)
 -----------------------------------------
-1. Copy the `switch/ProjectTenshin/` folder onto your SD card so you have:
-     sdmc:/switch/ProjectTenshin/ProjectTenshin.nro
+1. Copy the `switch/ReplicantDragoon/` folder onto your SD card so you have:
+     sdmc:/switch/ReplicantDragoon/ReplicantDragoon.nro
 2. Copy your legally obtained extracted Panzer Dragoon Orta Xbox disc into:
-     sdmc:/switch/ProjectTenshin/disc/
-3. Launch ProjectTenshin via **Title Takeover (hold R while launching a game)**
+     sdmc:/switch/ReplicantDragoon/disc/
+3. Launch ReplicantDragoon via **Title Takeover (hold R while launching a game)**
    for full RAM access — required for Turbo Switch Vulkan (Mesa NVK).
    Applet Mode falls back to SDL2 software rendering with reduced RAM.
 
@@ -35,7 +35,7 @@ What the ROM-free NRO verifies on Switch hardware
 - Hardware texture/depth/MSAA probe (BGRA8, DXT1/3/5, D24S8, D32S8, D32F, 2x/4x)
 - Full embedded AArch64 static recompilation runtime self-test suite
   (fiber_switch_arm64.S, portable IEEE math, D3D8, DirectSound, ADPCM, Kernel)
-- Persistent settings in sdmc:/switch/ProjectTenshin/launcher.json
+- Persistent settings in sdmc:/switch/ReplicantDragoon/launcher.json
 
 Credits & Source
 ----------------
