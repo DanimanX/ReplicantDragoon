@@ -1,4 +1,4 @@
-ProjectTenshin — Dead or Alive 3++ for Android (arm64-v8a, SDL3 + Vulkan)
+ReplicantDragoon — Panzer Dragoon Orta for Android (arm64-v8a, SDL3 + Vulkan)
 =========================================================================
 
 Native Android arm64-v8a port of ProjectTenshin (based on NoRain211/doa3-re)
@@ -31,7 +31,7 @@ CMake 3.22.1):
   TENSHIN_DISC=/path/to/doa3.iso platform/android/build_apk.sh
 
 This lifts your legal DOA3 ISO (Japan 3.1, USA 3.0, or Europe 3.2) and compiles
-the full native Dead or Alive 3++ AOT runner directly into:
+the full native Panzer Dragoon Orta AOT runner directly into:
   dist/ProjectTenshin-1.2.0-android-arm64.apk
 
 Install via adb:

@@ -475,7 +475,7 @@ int main(int argc, char **argv) {
         SDL_Window *pre_win = nullptr;
         for (int i = 0; i < 100 && !pre_win; ++i) {
             SDL_PumpEvents();
-            pre_win = SDL_CreateWindow("ProjectTenshin — Dead or Alive 3++", 1280, 720,
+            pre_win = SDL_CreateWindow("ReplicantDragoon — Panzer Dragoon Orta", 1280, 720,
                                        SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN);
             if (!pre_win) SDL_Delay(20);
         }
@@ -787,7 +787,7 @@ int main(int argc, char **argv) {
             drawText(ren, 36, 126, "- Native AArch64 cooperative fibers (fiber_switch_arm64.S)", kMuted);
             drawText(ren, 36, 142, "- Portable IEEE float / SSE / x86 flag semantics", kMuted);
             drawText(ren, 36, 158, "- D3D8 creation, draw, texture, render-state & shader models", kMuted);
-            drawText(ren, 36, 174, "- DirectSound 3936, Xbox ADPCM, HRTF, reverb & CRI Sofdec", kMuted);
+            drawText(ren, 36, 174, "- DirectSound 4928, Xbox ADPCM, HRTF, reverb & CRI Sofdec", kMuted);
             drawText(ren, 36, 190, "- Xbox kernel memory, threads, crypto, RTL & save journal", kMuted);
 
             fillRect(ren, run_test_btn, kGold, 220);
@@ -829,7 +829,7 @@ int main(int argc, char **argv) {
             touch_pad.render(ren, win_w, win_h, mask, true);
             SDL_SetRenderLogicalPresentation(ren, kCanvasW, kCanvasH, SDL_LOGICAL_PRESENTATION_LETTERBOX);
             fillRect(ren, {150, 120, 340, 74}, kBar, 185);
-            drawText(ren, 170, 134, "DOA3 / XBOX TOUCH CONTROLLER PREVIEW", kGold);
+            drawText(ren, 170, 134, "PANZER DRAGOON ORTA / XBOX TOUCH CONTROLLER", kGold);
             char st[96];
             std::snprintf(st, sizeof(st), "Mask: 0x%04X   Stick: (%.2f, %.2f)",
                           mask, touch_pad.stick_x(), touch_pad.stick_y());
@@ -837,15 +837,15 @@ int main(int argc, char **argv) {
             drawText(ren, 170, 172, "Tap MENU pill or press B/Back to return", kMuted);
         } else if (tab == TAB_DISC) {
             fillRect(ren, {16, 68, kCanvasW - 32, 268}, kBar, 215);
-            drawText(ren, 28, 84, "BRING YOUR OWN DISC (BYOD) — DEAD OR ALIVE 3", kGold);
+            drawText(ren, 28, 84, "BRING YOUR OWN DISC (BYOD) — PANZER DRAGOON ORTA", kGold);
             drawText(ren, 28, 106, "ROM-FREE RELEASE APK: no lifted x86 game code is shipped (no x86 interpreter).", kWhite);
-            drawText(ren, 28, 124, "1. Tap IMPORT to copy your extracted DOA3 folder (default.xbe + .afs) into app storage.", kMuted);
-            drawText(ren, 28, 142, "2. To boot and play DOA3 on Android, build your personal AOT APK locally on PC/Mac:", kMuted);
-            drawText(ren, 28, 160, "   TENSHIN_DISC=/path/to/doa3.iso platform/android/build_apk.sh", kCyan);
+            drawText(ren, 28, 124, "1. Tap IMPORT to copy your extracted Panzer Dragoon Orta folder (default.xbe) into app storage.", kMuted);
+            drawText(ren, 28, 142, "2. To boot and play Panzer Dragoon Orta on Android, build your personal AOT APK locally:", kMuted);
+            drawText(ren, 28, 160, "   TENSHIN_DISC=/path/to/pdo.iso platform/android/build_apk.sh", kCyan);
             drawText(ren, 28, 178, "   (Raw .iso files cannot boot directly without AOT lifting via xboxrecomp.)", kGold);
 
             fillRect(ren, import_btn, pst == kPickBusy ? kMuted : kGold, 220);
-            drawText(ren, 44, 220, pst == kPickBusy ? "IMPORTING DISC..." : "IMPORT DOA3 DISC FOLDER", kDark);
+            drawText(ren, 44, 220, pst == kPickBusy ? "IMPORTING DISC..." : "IMPORT PDO DISC FOLDER", kDark);
 
             drawText(ren, 28, 258, disc_status.substr(0, 72), imported_xbe.empty() ? kGold : kLime);
             if (disc_status.size() > 72) {

@@ -124,7 +124,7 @@ cp "$HERE/README.txt" "$P/switch/ProjectTenshin/README.txt"
 cp "$ROOT/LICENSE" "$P/switch/ProjectTenshin/licenses/ProjectTenshin-GPL3.txt"
 cp "$ROOT/NOTICE" "$P/switch/ProjectTenshin/licenses/NOTICE.txt"
 cp "$TURBO_VK_DIR/THIRD_PARTY_NOTICES.md" "$P/switch/ProjectTenshin/licenses/TURBO_VULKAN_NOTICES.md" 2>/dev/null || true
-printf 'Place your legal extracted Dead or Alive 3 Xbox disc (default.xbe + data) here.\n' \
+printf 'Place your legal extracted Panzer Dragoon Orta Xbox disc (default.xbe + data) here.\n' \
   > "$P/switch/ProjectTenshin/disc/PUT_YOUR_DISC_HERE.txt"
 
 ZIP_OUT="$OUT/ProjectTenshin-${VERSION}-switch.zip"

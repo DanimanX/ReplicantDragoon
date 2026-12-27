@@ -99,13 +99,13 @@ public class ProjectTenshinActivity extends SDLActivity {
             return;
         }
         discResult = "";
-        discMessage = "Selecting DOA3 disc folder...";
+        discMessage = "Selecting Panzer Dragoon Orta disc folder...";
         discLatch = null;
         runOnUiThread(() -> showDiscPrompt(
-            "Dead or Alive 3 Disc Folder",
-            "ProjectTenshin does not include game files.\n\n"
-            + "Select the extracted Dead or Alive 3 Xbox disc folder (containing default.xbe "
-            + "and .afs files) to import it into ProjectTenshin's private storage."
+            "Panzer Dragoon Orta Disc Folder",
+            "ReplicantDragoon does not include game files.\n\n"
+            + "Select the extracted Panzer Dragoon Orta Xbox disc folder (containing default.xbe) "
+            + "to import it into ReplicantDragoon's private storage."
         ));
     }
 
@@ -130,10 +130,10 @@ public class ProjectTenshinActivity extends SDLActivity {
         pickState.set(PICK_BUSY);
         discLatch = new CountDownLatch(1);
         runOnUiThread(() -> showDiscPrompt(
-            "Dead or Alive 3 Disc Folder",
-            "ProjectTenshin does not include game files.\n\n"
-            + "Select the extracted Dead or Alive 3 Xbox disc folder (containing default.xbe) "
-            + "to copy it into ProjectTenshin's private storage."
+            "Panzer Dragoon Orta Disc Folder",
+            "ReplicantDragoon does not include game files.\n\n"
+            + "Select the extracted Panzer Dragoon Orta Xbox disc folder (containing default.xbe) "
+            + "to copy it into ReplicantDragoon's private storage."
         ));
         try {
             discLatch.await();
@@ -288,7 +288,7 @@ public class ProjectTenshinActivity extends SDLActivity {
         box.addView(bar, lp);
 
         final AlertDialog progressDlg = new AlertDialog.Builder(this)
-            .setTitle("Extracting Dead or Alive 3 ISO")
+            .setTitle("Extracting Panzer Dragoon Orta ISO")
             .setView(box)
             .setCancelable(false)
             .create();
@@ -345,7 +345,7 @@ public class ProjectTenshinActivity extends SDLActivity {
         box.setPadding(pad, pad, pad, pad);
 
         final TextView statusText = new TextView(this);
-        statusText.setText("Scanning selected DOA3 folder...");
+        statusText.setText("Scanning selected Panzer Dragoon Orta folder...");
         box.addView(statusText);
 
         final ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
@@ -356,7 +356,7 @@ public class ProjectTenshinActivity extends SDLActivity {
         box.addView(bar, lp);
 
         final AlertDialog progressDlg = new AlertDialog.Builder(this)
-            .setTitle("Importing Dead or Alive 3 Disc")
+            .setTitle("Importing Panzer Dragoon Orta Disc")
             .setView(box)
             .setCancelable(false)
             .create();
@@ -382,9 +382,9 @@ public class ProjectTenshinActivity extends SDLActivity {
                         applyImmersiveMode();
                         String msg = "No default.xbe or .iso found in the selected folder.";
                         new AlertDialog.Builder(ProjectTenshinActivity.this)
-                            .setTitle("DOA3 Disc Not Found")
+                            .setTitle("Panzer Dragoon Orta Disc Not Found")
                             .setMessage("No default.xbe or Xbox .iso file was found in the selected folder.\n\n"
-                                + "Select either your Dead or Alive 3 .iso image or extracted disc folder.")
+                                + "Select either your Panzer Dragoon Orta .iso image or extracted disc folder.")
                             .setPositiveButton("OK", (d, w) -> finishDiscPick("", msg, false))
                             .setCancelable(false)
                             .show();

@@ -159,7 +159,7 @@ functions.write_bytes(gzip.decompress((recipe / "functions.json.gz").read_bytes(
 
 build_game.run_logged([
     sys.executable, "-u", "-m", "tools.recomp", xbe, "--all", "--split", "1000",
-    "--game-name", "Dead or Alive 3",
+    "--game-name", "Panzer Dragoon Orta",
     "--functions", functions, "--disasm-dir", work / "none",
     "--func-id-dir", work / "none", "--abi-dir", work / "none",
     "--icall-sites", work / "none.json",

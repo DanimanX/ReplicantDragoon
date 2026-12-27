@@ -4113,7 +4113,7 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
     // Fallback if window was not pre-created on SDLThread.
     for (int attempt = 0; !claimed && attempt < 200; ++attempt) {
         SDL_PumpEvents();
-        window = SDL_CreateWindow("ProjectTenshin — Dead or Alive 3++", win_w, win_h, win_flags);
+        window = SDL_CreateWindow("ReplicantDragoon — Panzer Dragoon Orta", win_w, win_h, win_flags);
         if (window && SDL_ClaimWindowForGPUDevice(device, window)) {
             claimed = true;
             break;
@@ -4134,7 +4134,7 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
     }
 
     SDL_Window *window = SDL_CreateWindow(
-        "ProjectTenshin — Dead or Alive 3++", win_w, win_h, win_flags);
+        "ReplicantDragoon — Panzer Dragoon Orta", win_w, win_h, win_flags);
     if (!window || !SDL_ClaimWindowForGPUDevice(device, window)) {
 #endif
         std::fprintf(stderr, "[presenter] SDL create/claim window failed: %s\n", SDL_GetError());

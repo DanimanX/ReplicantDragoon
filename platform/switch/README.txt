@@ -1,4 +1,4 @@
-ProjectTenshin — Dead or Alive 3++ for Nintendo Switch (.nro)
+ReplicantDragoon — Panzer Dragoon Orta for Nintendo Switch (.nro)
 =============================================================
 
 Powered by Turbo Switch Vulkan (Mesa 26.2.3 NVK, kkozhelin/turbo-switch-vulkan)
@@ -8,14 +8,14 @@ support.
 
 Bring Your Own Data (BYOD)
 --------------------------
-ProjectTenshin does NOT include Dead or Alive 3 or any copyrighted Xbox game
+ReplicantDragoon does NOT include Panzer Dragoon Orta or any copyrighted Xbox game
 files or ROM-derived code.
 
 Installation (Atmosphere / Homebrew Menu)
 -----------------------------------------
 1. Copy the `switch/ProjectTenshin/` folder onto your SD card so you have:
      sdmc:/switch/ProjectTenshin/ProjectTenshin.nro
-2. Copy your legally obtained extracted Dead or Alive 3 Xbox disc into:
+2. Copy your legally obtained extracted Panzer Dragoon Orta Xbox disc into:
      sdmc:/switch/ProjectTenshin/disc/
 3. Launch ProjectTenshin via **Title Takeover (hold R while launching a game)**
    for full RAM access — required for Turbo Switch Vulkan (Mesa NVK).

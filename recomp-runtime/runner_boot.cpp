@@ -224,6 +224,13 @@ void bootGuest()
 #ifdef RECOMP_DOAXBV_BINDINGS
     /* DOAXBV's options defaults table turns Vibration off; default it on. */
     *recomp_memory(0x003a4c35u, 1u) = 1u;
+#elif defined(RECOMP_PDO_USA_BINDINGS)
+    /* Panzer Dragoon Orta (USA, XDK 4928) native display shape. */
+    {
+        unsigned aspect_w = 16u, aspect_h = 9u;
+        const bool widescreen = recomp_widescreen(&aspect_w, &aspect_h);
+        recomp_d3d_frame_adapter_set_shape(widescreen, aspect_w, aspect_h);
+    }
 #else
     /* DOA3 reads the stick only with Analog Button on, but its options
        defaults table turns it off; default it on. Saves keep their choice. */

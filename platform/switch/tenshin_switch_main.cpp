@@ -383,7 +383,7 @@ int main(int argc, char **argv) {
 
         // Top bar
         fillRect(fb, 0, 0, kFbW, 56, kBar);
-        drawText(fb, 28, 20, std::string("PROJECTTENSHIN v") + TENSHIN_VERSION + "  NINTENDO SWITCH / TURBO VULKAN", kGold, 2);
+        drawText(fb, 28, 20, std::string("REPLICANTDRAGOON v") + TENSHIN_VERSION + "  NINTENDO SWITCH / TURBO VULKAN", kGold, 2);
         drawText(fb, kFbW - 310, 20, "L/R TABS   + EXIT", kMuted, 2);
 
         // Tab bar
@@ -439,7 +439,7 @@ int main(int argc, char **argv) {
             drawText(fb, 60, 392, line, test_ok ? kLime : kRed, 2);
 
             std::snprintf(line, sizeof(line), "SDMC DISC DIR: %s (%s)",
-                          disc_dir.c_str(), disc_found ? "DOA3 DISC FOUND" : "EMPTY");
+                          disc_dir.c_str(), disc_found ? "PDO DISC FOUND" : "EMPTY");
             drawText(fb, 60, 434, line, disc_found ? kLime : kGold, 2);
 
             drawText(fb, 60, 504, "ROM-FREE NRO: ZERO COPYRIGHTED XBOX BINARIES OR GAME ASSETS INCLUDED.", kWhite, 2);
@@ -449,7 +449,7 @@ int main(int argc, char **argv) {
             drawText(fb, 60, 198, "- NATIVE AARCH64 FIBER SWITCHER (FIBER_SWITCH_ARM64.S)", kWhite, 2);
             drawText(fb, 60, 232, "- PORTABLE IEEE FLOAT / SSE / X86 FLAG SEMANTICS", kWhite, 2);
             drawText(fb, 60, 266, "- D3D8 CREATION, DRAW, TEXTURE, STATE AND SHADER MODELS", kWhite, 2);
-            drawText(fb, 60, 300, "- DIRECTSOUND 3936, XBOX ADPCM, HRTF, REVERB, CRI SOFDEC", kWhite, 2);
+            drawText(fb, 60, 300, "- DIRECTSOUND 4928, XBOX ADPCM, HRTF, REVERB, CRI SOFDEC", kWhite, 2);
             drawText(fb, 60, 334, "- XBOX KERNEL MEMORY, THREADS, CRYPTO, RTL AND SAVE JOURNAL", kWhite, 2);
 
             fillRect(fb, 60, 390, 380, 54, kGold);
@@ -485,22 +485,22 @@ int main(int argc, char **argv) {
         } else if (tab == TAB_BYOD) {
             drawText(fb, 60, 152, "BRING YOUR OWN DISC (BYOD) AND SWITCH CONTROLS", kGold, 2);
             drawText(fb, 60, 198, "1. LAUNCH VIA TITLE TAKEOVER (HOLD R WHILE LAUNCHING A GAME).", kWhite, 2);
-            drawText(fb, 60, 232, "2. COPY YOUR LEGAL DOA3 DISC INTO SDMC:/SWITCH/PROJECTTENSHIN/DISC/", kWhite, 2);
+            drawText(fb, 60, 232, "2. COPY YOUR LEGAL PANZER DRAGOON ORTA DISC INTO SDMC:/SWITCH/REPLICANTDRAGOON/DISC/", kWhite, 2);
             drawText(fb, 60, 266, "3. BUILD A LOCAL AOT NRO WITH PLATFORM/SWITCH/BUILD_SWITCH_DOCKER.SH", kCyan, 2);
 
-            drawText(fb, 60, 332, "DOA3 JOY-CON / PRO CONTROLLER LAYOUT:", kGold, 2);
-            drawText(fb, 60, 370, "  D-PAD / L-STICK .. MOVE     Y / X .. FREE / PUNCH", kMuted, 2);
-            drawText(fb, 60, 404, "  A / B ............ KICK / THROW    L / R .. THROW / TAG", kMuted, 2);
-            drawText(fb, 60, 438, "  ZL / ZR .......... MACROS   L3 .. SWIMSUITS   + .. PAUSE/EXIT", kMuted, 2);
+            drawText(fb, 60, 332, "PANZER DRAGOON ORTA JOY-CON / PRO CONTROLLER LAYOUT:", kGold, 2);
+            drawText(fb, 60, 370, "  D-PAD / L-STICK .. AIM / MOVE   A / B .. FIRE / LOCK-ON", kMuted, 2);
+            drawText(fb, 60, 404, "  X / Y ............ WING MORPH   L / R .. CAMERA TURN", kMuted, 2);
+            drawText(fb, 60, 438, "  ZL / ZR .......... GLIDE / BRAKE   + .. PAUSE / EXIT", kMuted, 2);
 
             std::snprintf(line, sizeof(line), "DISC CHECK: %s  (PRESS A TO RESCAN)",
-                          disc_found ? "FOUND IN SDMC:/SWITCH/PROJECTTENSHIN/DISC/" : "NOT FOUND YET");
+                          disc_found ? "FOUND IN SDMC:/SWITCH/REPLICANTDRAGOON/DISC/" : "NOT FOUND YET");
             drawText(fb, 60, 514, line, disc_found ? kLime : kGold, 2);
         }
 
         // Footer
         fillRect(fb, 0, kFbH - 34, kFbW, 34, kBar);
-        drawText(fb, 28, kFbH - 24, "PROJECTTENSHIN — DEAD OR ALIVE 3++ PORT (GPL-3.0-OR-LATER)", kMuted, 2);
+        drawText(fb, 28, kFbH - 24, "REPLICANTDRAGOON — PANZER DRAGOON ORTA PORT (GPL-3.0-OR-LATER)", kMuted, 2);
 
 #if defined(TENSHIN_SWITCH_VULKAN)
         if (vk_active) {

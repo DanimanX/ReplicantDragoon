@@ -391,7 +391,7 @@ void title(const char *text)
     recomp_overlay_rect(-1000.0f, 0.0f, 2640.0f, 480.0f, menu.covering ? 0xff000000u : Backdrop);
     recomp_overlay_rect(40.0f, 38.0f, 6.0f, 52.0f, Red);
     recomp_overlay_text(58.0f, 40.0f, 4.0f, White, text);
-    recomp_overlay_text(60.0f, 78.0f, 2.0f, Gray, "DEAD OR ALIVE 3");
+    recomp_overlay_text(60.0f, 78.0f, 2.0f, Gray, "PANZER DRAGOON ORTA");
 }
 
 void footer(const char *text)

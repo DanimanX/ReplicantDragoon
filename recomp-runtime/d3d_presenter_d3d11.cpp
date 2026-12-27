@@ -42,7 +42,7 @@ static const unsigned char kSmaaSource[] = {
 namespace {
 
 constexpr wchar_t kWindowClassName[] = L"DOAXBVRecompPresenterWindow";
-constexpr wchar_t kWindowTitle[] = L"DOA3 Recomp";
+constexpr wchar_t kWindowTitle[] = L"ReplicantDragoon — Panzer Dragoon Orta";
 
 // RECOMP_UNPACED=1 skips host waits, so the game runs faster than 60 Hz.
 bool unpacedRun()
@@ -983,7 +983,7 @@ bool createWindow(RecompD3dPresenter *presenter)
     presenter->window = CreateWindowExW(
         0u,
         kWindowClassName,
-        unpacedRun() ? L"DOA3 Recomp (unpaced)" : kWindowTitle,
+        unpacedRun() ? L"ReplicantDragoon — Panzer Dragoon Orta (unpaced)" : kWindowTitle,
         style,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -4080,7 +4080,7 @@ RecompD3dPresenterError submitPresent(
         const ULONGLONG now = GetTickCount64();
         if (sampleFrameRate(presenter->frame_rate, now, fps, frame_ms)) {
             char title[96];
-            std::snprintf(title, sizeof title, "DOA3 Recomp%s | %.1f FPS | %.1f ms/frame",
+            std::snprintf(title, sizeof title, "ReplicantDragoon%s | %.1f FPS | %.1f ms/frame",
                 unpacedRun() ? " (unpaced)" : "", fps, frame_ms);
             SetWindowTextA(presenter->window, title);
             // A late frame took over 1.5x this second's average: visible judder.

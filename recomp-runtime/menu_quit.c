@@ -398,6 +398,9 @@ void recomp_menu_quit_install(void)
 {
     ready = label_made = false;
     quit_position = -1;
+#ifdef RECOMP_PDO_USA_BINDINGS
+    return;
+#endif
 #ifdef RECOMP_DOA3_EUR_BINDINGS
     /* Europe's main menu keeps 10-byte entries with three sprite ids each and
        renumbers the sprites, so the Japan layout above does not fit it; every
