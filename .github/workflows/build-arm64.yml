@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Builds and verifies the ROM-free ReplicantDragoon Linux ARM64 (Snapdragon Freedreno/Turnip) package.
+name: Build Linux ARM64 Vulkan
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build & Vulkan dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends \
+            build-essential cmake ninja-build pkg-config python3 \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxfixes-dev libxss-dev libwayland-dev libxkbcommon-dev \
+            libasound2-dev libpulse-dev libdrm-dev libgbm-dev libudev-dev \
+            mesa-vulkan-drivers libvulkan1 libshaderc-dev || true
+
+      - name: Configure, build and test Linux ARM64 runtime
+        run: |
+          cmake -S recomp-runtime -B build/recomp-runtime-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DRECOMP_PDO_USA=ON \
+            -DRECOMP_FETCH_SDL3=ON \
+            -DSDL_UNIX_CONSOLE_BUILD=ON
+          cmake --build build/recomp-runtime-arm64 --parallel "$(nproc)" \
+            --target recomp_runtime_test dragoon_vk_probe recomp_freedreno_vulkan_test
+          ./build/recomp-runtime-arm64/recomp_runtime_test
+          ./build/recomp-runtime-arm64/recomp_freedreno_vulkan_test
+          ./build/recomp-runtime-arm64/dragoon_vk_probe --headless
+
+      - name: Assemble Linux ARM64 Vulkan release archive
+        run: |
+          PKG="ReplicantDragoon-Linux-ARM64-Vulkan"
+          mkdir -p "dist/${PKG}/bin" "dist/${PKG}/tools/pdo-usa"
+          cp build/recomp-runtime-arm64/dragoon_vk_probe build/recomp-runtime-arm64/recomp_runtime_test "dist/${PKG}/bin/"
+          cp build_game.sh run_game.sh LICENSE NOTICE README.md "dist/${PKG}/"
+          cp tools/build_game.py tools/extract_iso.py tools/run_game.py tools/xbe_info.py "dist/${PKG}/tools/"
+          cp tools/pdo-usa/* "dist/${PKG}/tools/pdo-usa/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+
+      - name: Upload Linux ARM64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReplicantDragoon-Linux-ARM64-Vulkan
+          path: |
+            dist/ReplicantDragoon-Linux-ARM64-Vulkan.tar.gz
+            dist/ReplicantDragoon-Linux-ARM64-Vulkan.tar.gz.sha256
+
+      - name: Publish Linux ARM64 package to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          FILES="dist/ReplicantDragoon-Linux-ARM64-Vulkan.tar.gz dist/ReplicantDragoon-Linux-ARM64-Vulkan.tar.gz.sha256"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" $FILES --clobber
+          else
+            gh release create "$TAG" $FILES \
+              --title "ReplicantDragoon $TAG (Windows x64, macOS ARM64, Linux)" \
+              --generate-notes --latest
+          fi

@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Builds and verifies the ROM-free ReplicantDragoon macOS ARM64 (Apple Silicon Metal)
+# release package (SDL3 GPU Metal runtime, hardware probe, self-tests, BYOD tooling).
+# Zero copyrighted game files or ROM-derived code ever enter CI or releases.
+name: Build macOS ARM64 Metal
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies (Homebrew)
+        run: brew install cmake ninja sdl3
+
+      - name: Python tooling unit tests
+        run: python3 -m unittest discover -s tools -p "test_*.py" -v
+
+      - name: Build macOS ARM64 Metal runtime & run self-tests
+        run: |
+          chmod +x build_game.sh run_game.sh platform/macos/build_macos_release.sh
+          cmake -S recomp-runtime -B build/recomp-runtime -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DRECOMP_PDO_USA=ON
+          cmake --build build/recomp-runtime --parallel "$(sysctl -n hw.ncpu)" \
+            --target recomp_runtime_test dragoon_vk_probe recomp_freedreno_vulkan_test
+          ./build/recomp-runtime/recomp_runtime_test
+          ./build/recomp-runtime/recomp_freedreno_vulkan_test
+          ./build/recomp-runtime/dragoon_vk_probe --headless
+
+      - name: Assemble macOS ARM64 release archive
+        run: ./platform/macos/build_macos_release.sh
+
+      - name: Upload macOS ARM64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReplicantDragoon-macOS-arm64
+          path: |
+            dist/ReplicantDragoon-macOS-arm64.tar.gz
+            dist/ReplicantDragoon-macOS-arm64.tar.gz.sha256
+
+      - name: Publish macOS ARM64 package to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          FILES="dist/ReplicantDragoon-macOS-arm64.tar.gz dist/ReplicantDragoon-macOS-arm64.tar.gz.sha256"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" $FILES --clobber
+          else
+            gh release create "$TAG" $FILES \
+              --title "ReplicantDragoon $TAG (Windows x64, macOS ARM64, Linux)" \
+              --generate-notes --latest
+          fi
