@@ -27,7 +27,7 @@ jobs:
           sudo apt-get install -qy --no-install-recommends \
             build-essential cmake ninja-build pkg-config python3 \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
-            libxfixes-dev libxss-dev libwayland-dev libxkbcommon-dev \
+            libxfixes-dev libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev \
             libasound2-dev libpulse-dev libdrm-dev libgbm-dev libudev-dev \
             mesa-vulkan-drivers libvulkan1 libshaderc-dev || true
 
@@ -37,6 +37,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DRECOMP_PDO_USA=ON \
             -DRECOMP_FETCH_SDL3=ON \
+            -DSDL_X11_XTEST=OFF \
             -DSDL_UNIX_CONSOLE_BUILD=ON
           cmake --build build/recomp-runtime-arm64 --parallel "$(nproc)" \
             --target recomp_runtime_test dragoon_vk_probe recomp_freedreno_vulkan_test
