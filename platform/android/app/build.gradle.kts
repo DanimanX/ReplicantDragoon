@@ -21,6 +21,7 @@ val tenshinProgramEbp = (project.findProperty("tenshinProgramEbp") as String?)
     ?: ""
 val tenshinDoa3Jp = (project.findProperty("tenshinDoa3Jp") as String?) ?: "OFF"
 val tenshinDoa3Eur = (project.findProperty("tenshinDoa3Eur") as String?) ?: "OFF"
+val tenshinPdoUsa = (project.findProperty("tenshinPdoUsa") as String?) ?: "ON"
 val tenshinShadercLib = (project.findProperty("tenshinShadercLib") as String?)
     ?: System.getenv("TENSHIN_SHADERC_LIB")
     ?: ""
@@ -57,6 +58,7 @@ android {
                     "-DCMAKE_BUILD_TYPE=Release",
                     "-DRECOMP_APP_VERSION=$tenshinVersionName",
                     "-DRECOMP_SDL3_SRC=$tenshinSdl3Src",
+                    "-DRECOMP_PDO_USA=$tenshinPdoUsa",
                     "-DRECOMP_NETPLAY_VERSION=android-$tenshinVersionName"
                 )
                 if (tenshinImGuiSrc.isNotBlank()) {
