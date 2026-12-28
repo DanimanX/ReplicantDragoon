@@ -84,6 +84,14 @@ uint32_t xbox_HeapCheckpoint(void)
     return test_heap_cursor;
 }
 
+void xbox_HeapStateSave(XboxHeapState *state)
+{
+    state->cursor = test_heap_cursor;
+    state->contiguous_cursor = test_heap_cursor + 0x01000000u;
+    state->image_gap_floor = 0x00010000u;
+    state->image_gap_cursor = 0x00010000u;
+}
+
 bool xbox_HeapRestore(uint32_t checkpoint)
 {
     if (checkpoint < TEST_HEAP_BASE || checkpoint > test_heap_cursor) {

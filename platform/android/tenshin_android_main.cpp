@@ -45,7 +45,7 @@ extern "C" int recomp_runtime_test_entry(int argc, char **argv);
 #endif
 
 #ifndef TENSHIN_VERSION
-#define TENSHIN_VERSION "1.3.8"
+#define TENSHIN_VERSION "1.1.1"
 #endif
 
 namespace {
@@ -214,8 +214,16 @@ std::string findImportedXbe(const std::string &disc_dir) {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (!fs::is_directory(disc_dir, ec)) return {};
+    // Fast direct check so subdirectory permissions (e.g. .recomp-storage) never hide default.xbe.
+    for (const char *direct : {"default.xbe", "Default.xbe", "DEFAULT.XBE"}) {
+        fs::path candidate = fs::path(disc_dir) / direct;
+        if (fs::is_regular_file(candidate, ec)) {
+            return candidate.string();
+        }
+    }
     std::string iso_candidate;
-    for (const auto &entry : fs::recursive_directory_iterator(disc_dir, ec)) {
+    for (const auto &entry : fs::recursive_directory_iterator(
+             disc_dir, fs::directory_options::skip_permission_denied, ec)) {
         if (!entry.is_regular_file(ec)) continue;
         std::string name = entry.path().filename().string();
         for (char &c : name) {
@@ -234,7 +242,8 @@ std::string findImportedXbe(const std::string &disc_dir) {
         const RecompXisoResult r = recomp_xiso_extract(
             iso_candidate.c_str(), disc_dir.c_str(), nullptr, nullptr);
         if (r.ok) {
-            for (const auto &entry : fs::recursive_directory_iterator(disc_dir, ec)) {
+            for (const auto &entry : fs::recursive_directory_iterator(
+                     disc_dir, fs::directory_options::skip_permission_denied, ec)) {
                 if (!entry.is_regular_file(ec)) continue;
                 std::string name = entry.path().filename().string();
                 for (char &c : name) {
@@ -437,7 +446,8 @@ int main(int argc, char **argv) {
 #ifdef __ANDROID__
     // Never pop up the Android soft keyboard over DOA3 gameplay.
     SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0");
-    // Use 64 KB full buffering on last_run.log to avoid FUSE write stalls.
+    // Use 64 KB full buffering on last_run.log to avoid FUSE write stalls;
+    // error paths call fflush(stderr) explicitly.
     const std::string log_path = ext_root + "/last_run.log";
     if (FILE *lf = std::freopen(log_path.c_str(), "w", stderr)) {
         std::setvbuf(lf, nullptr, _IOFBF, 65536u);
@@ -451,13 +461,27 @@ int main(int argc, char **argv) {
     applyRuntimeEnv(settings, spirv_dir, tmp_dir);
 
 #ifdef TENSHIN_ANDROID_BOOT_GAME
-    // Ensure the user's legal DOA3 disc folder is imported BEFORE creating the
-    // Vulkan swapchain, then boot Dead or Alive 3++ (AOT or Unicorn x86-32 TCG JIT).
+    // Ensure the user's legal Panzer Dragoon Orta disc folder is imported BEFORE creating
+    // the Vulkan swapchain (check both external and internal app storage).
     std::string xbe = findImportedXbe(disc_dir);
+#ifdef __ANDROID__
+    if (xbe.empty()) {
+        if (const char *intl = SDL_GetAndroidInternalStoragePath()) {
+            if (intl[0] != '\0') xbe = findImportedXbe(std::string(intl) + "/disc");
+        }
+    }
+#endif
     if (xbe.empty()) {
         std::string picked = callPickDiscFolderBlockingJni();
         if (!picked.empty()) {
             xbe = findImportedXbe(disc_dir);
+#ifdef __ANDROID__
+            if (xbe.empty()) {
+                if (const char *intl = SDL_GetAndroidInternalStoragePath()) {
+                    if (intl[0] != '\0') xbe = findImportedXbe(std::string(intl) + "/disc");
+                }
+            }
+#endif
             if (xbe.empty()) xbe = picked;
         }
     }
@@ -506,7 +530,7 @@ int main(int argc, char **argv) {
     const VulkanProbeReport vk = runVulkanProbe();
 
     SDL_Window *window = SDL_CreateWindow(
-        "ProjectTenshin Android", 1280, 720,
+        "ReplicantDragoon Android", 1280, 720,
         SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!window) {
         SDL_Quit();
@@ -726,7 +750,7 @@ int main(int argc, char **argv) {
 
         // Top bar
         fillRect(ren, {0, 0, kCanvasW, 28}, kBar, 240);
-        drawText(ren, 12, 10, std::string("PROJECTTENSHIN v") + TENSHIN_VERSION + "  ANDROID ARM64 / VULKAN", kGold);
+        drawText(ren, 12, 10, std::string("REPLICANTDRAGOON v") + TENSHIN_VERSION + "  ANDROID ARM64 / VULKAN", kGold);
         drawText(ren, kCanvasW - 148, 10, "LB/RB OR TAP TABS", kMuted);
 
         // Tab strip

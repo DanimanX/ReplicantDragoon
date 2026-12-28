@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "d3d_presenter.h"
 #include "d3d_draw_model.h"
+#include "d3d_vertex_program.h"
 
 #include <SDL3/SDL.h>
 
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -955,6 +957,209 @@ static bool testSampleActiveTargetDeclines()
     return passed;
 }
 
+// Verifies NV2A extended vertex programs (ARL + relative c[16+a0], UBYTE4/D3DCOLOR
+// attributes, table fog), NV2A register-combiner pixel shaders (default and custom
+// final combiners + BUMPENVMAP), FXC-safe HLSL generation, and live Vulkan pipeline
+// compilation/submission for PDO-style multi-stage draws.
+static bool testPdoVertexAndPixelShaders()
+{
+    RecompD3dProgramAttr attrs[16]{};
+    attrs[0] = {0x32u, 0u, 0u};   // FLOAT3 position
+    attrs[1] = {0x44u, 0u, 12u};  // UBYTE4 bone index
+    attrs[3] = {0x40u, 0u, 16u};  // D3DCOLOR diffuse
+    attrs[9] = {0x22u, 0u, 20u};  // FLOAT2 uv
+
+    // Minimal NV2A vertex program:
+    //   0: ARL a0.x, v1.x
+    //   1: ADD r12, v0, c[16 + a0]
+    //   2: MOV o3, v3
+    //   3: MOV o9, v9  (final=1)
+    auto encode_src = [](uint32_t mux, uint32_t reg, uint32_t swiz, bool neg) -> uint32_t {
+        return (mux & 3u) | ((reg & 15u) << 2u) | ((swiz & 255u) << 6u) | (neg ? (1u << 14u) : 0u);
+    };
+    auto encode_insn = [&](uint32_t mac, uint32_t ilu, uint32_t attr, uint32_t constant,
+                           uint32_t sx, uint32_t sy, uint32_t sz,
+                           uint32_t reg, uint32_t mm, uint32_t im,
+                           uint32_t om, uint32_t out, bool rel, bool end) {
+        uint32_t a = ((ilu & 7u) << 25u) | ((mac & 15u) << 21u) |
+                     ((constant & 255u) << 13u) | ((attr & 15u) << 9u) |
+                     (((sx >> 14u) & 1u) << 8u) | ((sx >> 6u) & 255u);
+        uint32_t b = (((sx >> 2u) & 15u) << 28u) | ((sx & 3u) << 26u) |
+                     (((sy >> 14u) & 1u) << 25u) | (((sy >> 6u) & 255u) << 17u) |
+                     (((sy >> 2u) & 15u) << 13u) | ((sy & 3u) << 11u) |
+                     (((sz >> 14u) & 1u) << 10u) | (((sz >> 6u) & 255u) << 2u) |
+                     (((sz >> 4u) & 3u));
+        uint32_t c = (((sz >> 2u) & 3u) << 30u) | ((sz & 3u) << 28u) |
+                     ((mm & 15u) << 24u) | ((reg & 15u) << 20u) | ((im & 15u) << 16u) |
+                     ((om & 15u) << 12u) | (om ? 2048u : 0u) |
+                     ((out & 255u) << 3u) | (rel ? 2u : 0u) | (end ? 1u : 0u);
+        return std::array<uint32_t, 4>{0u, a, b, c};
+    };
+    const uint32_t kIdSwiz = (0u << 6u) | (1u << 4u) | (2u << 2u) | 3u;
+    const auto i0 = encode_insn(13u, 0u, 1u, 0u, encode_src(2u, 0u, kIdSwiz, false), 0u, 0u, 0u, 0u, 0u, 0u, 0u, false, false);
+    const auto i1 = encode_insn(3u, 0u, 0u, 16u, encode_src(2u, 0u, kIdSwiz, false), 0u, encode_src(3u, 0u, kIdSwiz, false), 12u, 15u, 0u, 0u, 0u, true, false);
+    const auto i2 = encode_insn(1u, 0u, 3u, 0u, encode_src(2u, 0u, kIdSwiz, false), 0u, 0u, 0u, 0u, 0u, 15u, 3u, false, false);
+    const auto i3 = encode_insn(1u, 0u, 9u, 0u, encode_src(2u, 0u, kIdSwiz, false), 0u, 0u, 0u, 0u, 0u, 15u, 9u, false, true);
+    uint32_t prog[4][4];
+    std::memcpy(prog[0], i0.data(), 16u);
+    std::memcpy(prog[1], i1.data(), 16u);
+    std::memcpy(prog[2], i2.data(), 16u);
+    std::memcpy(prog[3], i3.data(), 16u);
+
+    std::string glsl_vs, msl_vs, hlsl_vs;
+    if (!recomp_d3d_vertex_program_glsl_source_ex(prog, 4u, attrs, false, glsl_vs) ||
+        !recomp_d3d_vertex_program_msl_source_ex(prog, 4u, attrs, false, msl_vs) ||
+        !recomp_d3d_vertex_program_source_ex(prog, 4u, attrs, false, hlsl_vs)) {
+        std::fprintf(stderr, "FAIL vertex program _ex translation\n");
+        return false;
+    }
+    if (hlsl_vs.find("clamp(16 + a0, 0, 191)") == std::string::npos ||
+        hlsl_vs.find("float4(0.0)") != std::string::npos ||
+        hlsl_vs.find("float4(1.0)") != std::string::npos) {
+        std::fprintf(stderr, "FAIL HLSL vertex program FXC safety check\n");
+        return false;
+    }
+
+    // NV2A pixel shader with default final combiner (final_abcd == 0 && final_efg == 0)
+    // and 2 texture stages (PROJECT2D + BUMPENVMAP).
+    RecompD3dPixelShader ps{};
+    ps.enabled = true;
+    ps.combiner_count = 1u;
+    ps.texture_modes = 0x01u | (0x06u << 5u); // st0 PROJECT2D, st1 BUMPENVMAP
+    ps.rgb_inputs[0] = (0x08u << 24u) | (0x04u << 16u);   // A=t0.rgb, B=v0.rgb
+    ps.alpha_inputs[0] = (0x18u << 24u) | (0x14u << 16u); // A=t0.a, B=v0.a
+    ps.rgb_outputs[0] = (0x0cu << 4u);                    // ab -> r0
+    ps.alpha_outputs[0] = (0x0cu << 4u);                  // ab -> r0
+    ps.constant0[0] = 0xff804020u;
+
+    const uint64_t h0 = recomp_d3d_pixel_shader_hash(ps);
+    ps.constant0[0] = 0xff112233u; // dynamic constant must not change pipeline hash
+    const uint64_t h1 = recomp_d3d_pixel_shader_hash(ps);
+    ps.final_abcd = 0x0c000000u;   // structural change must change pipeline hash
+    const uint64_t h2 = recomp_d3d_pixel_shader_hash(ps);
+    ps.final_abcd = 0u;
+    if (h0 == 0u || h0 != h1 || h0 == h2) {
+        std::fprintf(stderr, "FAIL pixel shader structural hash\n");
+        return false;
+    }
+
+    std::string glsl_ps, msl_ps, hlsl_ps;
+    if (!recomp_d3d_pixel_program_glsl_source(ps, glsl_ps) ||
+        !recomp_d3d_pixel_program_msl_source(ps, msl_ps) ||
+        !recomp_d3d_pixel_program_hlsl_source(ps, hlsl_ps)) {
+        std::fprintf(stderr, "FAIL pixel program translation\n");
+        return false;
+    }
+    if (hlsl_ps.find("lerp(fog_color.rgb") == std::string::npos ||
+        hlsl_ps.find("float4(0.0)") != std::string::npos ||
+        hlsl_ps.find("float3(1.0)") != std::string::npos) {
+        std::fprintf(stderr, "FAIL HLSL pixel program FXC safety / default final combiner check\n");
+        return false;
+    }
+
+    // Submit a live Vulkan draw with extended vertex attrs + pixel shader + extra_textures[0],
+    // plus a 3-texcoord FVF 0x342 draw with fixed stages & texture transforms.
+    RecompD3dPresenter *presenter = nullptr;
+    if (!expect("create for PDO shaders", recomp_d3d_presenter_create(&kTestConfig, &presenter))) {
+        return false;
+    }
+
+    struct ProgVert {
+        float x, y, z;
+        uint8_t bone[4];
+        uint32_t diffuse;
+        float u, v;
+    };
+    const ProgVert pverts[3] = {
+        {100.0f, 100.0f, 0.5f, {0, 0, 0, 0}, 0xffffffffu, 0.0f, 0.0f},
+        {300.0f, 100.0f, 0.5f, {0, 0, 0, 0}, 0xffffffffu, 1.0f, 0.0f},
+        {100.0f, 300.0f, 0.5f, {0, 0, 0, 0}, 0xffffffffu, 0.0f, 1.0f},
+    };
+    const uint16_t indices[3] = {0, 1, 2};
+    const uint32_t texels[4] = {0xffffffffu, 0xff808080u, 0xff404040u, 0xffffffffu};
+
+    RecompD3dPresenterCommand cmd{};
+    cmd.type = RECOMP_D3D_PRESENTER_COMMAND_DRAW;
+    auto &d = cmd.data.draw;
+    d.primitive_type = RECOMP_D3D_PT_TRIANGLELIST;
+    d.index_count = d.vertex_count = 3u;
+    d.triangle_count = 1u;
+    d.vertex_stride = sizeof(ProgVert);
+    d.fvf = 0x112u;
+    d.vertex_bytes = pverts;
+    d.index_bytes = indices;
+    d.blend.color_write_mask = 15u;
+    d.program_count = 4u;
+    std::memcpy(d.program, prog, sizeof prog);
+    d.program_constants[58][0] = 320.0f;
+    d.program_constants[58][1] = -240.0f;
+    d.program_constants[58][2] = 1.0f;
+    d.program_constants[59][0] = 320.0f;
+    d.program_constants[59][1] = 240.0f;
+    d.program_constants[59][2] = 0.0f;
+    d.has_program_attrs = true;
+    std::memcpy(d.program_attrs, attrs, sizeof attrs);
+    d.has_texture = true;
+    d.texture.data = 0x02000000u;
+    d.texture.format_byte = RECOMP_D3D_TEXTURE_FORMAT_LIN_A8R8G8B8;
+    d.texture.width = 2u;
+    d.texture.height = 2u;
+    d.texture.pitch = 8u;
+    d.texture.bits_per_pixel = 32u;
+    d.texture.linear = true;
+    d.texture_bytes = texels;
+    d.texture_byte_count = sizeof texels;
+    d.extra_textures[0].has_texture = true;
+    d.extra_textures[0].texture = d.texture;
+    d.extra_textures[0].texture.data = 0x02001000u;
+    d.extra_textures[0].texture_bytes = texels;
+    d.extra_textures[0].texture_byte_count = sizeof texels;
+    d.pixel_shader = ps;
+
+    bool passed = expect("PDO VP+PS draw submit", recomp_d3d_presenter_submit(presenter, &cmd));
+
+    // Also test FVF 0x342 (XYZ | DIFFUSE | TEX3) with fixed stages + texture transforms.
+    struct Tex3Vert {
+        float x, y, z;
+        uint32_t diffuse;
+        float uv[6];
+    };
+    const Tex3Vert t3verts[3] = {
+        {-0.5f, -0.5f, 0.5f, 0xffffffffu, {0, 0, 0, 0, 0, 0}},
+        {0.5f, -0.5f, 0.5f, 0xffffffffu, {1, 0, 1, 0, 1, 0}},
+        {0.0f, 0.5f, 0.5f, 0xffffffffu, {0.5f, 1, 0.5f, 1, 0.5f, 1}},
+    };
+    RecompD3dPresenterCommand cmd2{};
+    cmd2.type = RECOMP_D3D_PRESENTER_COMMAND_DRAW;
+    auto &d2 = cmd2.data.draw;
+    d2.primitive_type = RECOMP_D3D_PT_TRIANGLELIST;
+    d2.index_count = d2.vertex_count = 3u;
+    d2.triangle_count = 1u;
+    d2.vertex_stride = sizeof(Tex3Vert);
+    d2.fvf = 0x342u;
+    d2.vertex_bytes = t3verts;
+    d2.index_bytes = indices;
+    d2.blend.color_write_mask = 15u;
+    d2.has_transform = true;
+    d2.transform[0] = d2.transform[5] = d2.transform[10] = d2.transform[15] = 1.0f;
+    d2.has_texture = true;
+    d2.texture = d.texture;
+    d2.texture_bytes = texels;
+    d2.texture_byte_count = sizeof texels;
+    d2.has_fixed_stages = true;
+    d2.fixed_stages[0] = {4u, 2u, 0u, 4u, 2u, 0u}; // MODULATE(TEXTURE, DIFFUSE)
+    d2.has_tex_transforms = true;
+    d2.tex_transform_flags[0] = 2u;
+    d2.tex_transforms[0][0] = d2.tex_transforms[0][5] = d2.tex_transforms[0][10] = d2.tex_transforms[0][15] = 1.0f;
+    passed &= expect("PDO FVF 0x342 fixed-stage draw submit", recomp_d3d_presenter_submit(presenter, &cmd2));
+    passed &= expect("PDO shader tick", tick(presenter, 1u));
+    passed &= expect("destroy after PDO shaders", recomp_d3d_presenter_destroy(&presenter));
+    if (passed) {
+        std::puts("PASS testPdoVertexAndPixelShaders");
+    }
+    return passed;
+}
+
 int main()
 {
     // Run tests headless so no windows pop up during CI / test runs
@@ -976,7 +1181,8 @@ int main()
         !testWaterScene("0") || !testWaterScene("4") || !testFog() || !testMsaa() || !testClose() ||
         !testReleaseTargets() || !testReplaceQueuedTexture() || !testGamma() || !testShapeChange("2") ||
         !testShapeChange("1") || !testPresentDownscale() ||
-        !testBudgetDeclinesDraw() || !testSampleActiveTargetDeclines()) {
+        !testBudgetDeclinesDraw() || !testSampleActiveTargetDeclines() ||
+        !testPdoVertexAndPixelShaders()) {
         std::fprintf(stderr, "SDL_GPU presenter tests failed!\n");
         return 1;
     }

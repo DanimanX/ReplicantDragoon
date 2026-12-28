@@ -158,7 +158,20 @@ final class XisoExtractor {
             if (pfd == null) throw new IOException("Cannot open selected ISO file");
             try (FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
                  FileChannel ch = fis.getChannel()) {
-                long isoSize = ch.size();
+                long isoSize;
+                try {
+                    isoSize = ch.size();
+                } catch (IOException e) {
+                    isoSize = pfd.getStatSize();
+                }
+                if (isoSize <= 0L) {
+                    isoSize = pfd.getStatSize();
+                }
+                if (isoSize < (HEADER_SECTOR + 1L) * SECTOR_SIZE) {
+                    throw new IOException(
+                        "Selected file cannot be randomly read or is too small (" + isoSize + " bytes). "
+                        + "Make sure you selected an uncompressed .iso from local storage.");
+                }
                 long[] part = findPartition(ch, isoSize);
                 if (part == null) {
                     throw new IOException(
@@ -193,6 +206,10 @@ final class XisoExtractor {
                     }
                     File parent = outFile.getParentFile();
                     if (parent != null && !parent.exists()) parent.mkdirs();
+                    if (outFile.exists() && !outFile.canWrite()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        outFile.delete();
+                    }
 
                     try (FileOutputStream fos = new FileOutputStream(outFile)) {
                         long remaining = e.size;

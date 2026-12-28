@@ -86,7 +86,7 @@ bool sampleFrameRate(FrameRateCounter &counter, ULONGLONG now, double &fps, doub
    Vertex color comes from the stream or the admitted fixed-function lighting
    path. Unsupported lighting configurations retain the earlier texture/normal
    fallback. Texture alpha remains independent of lit diffuse RGB. */
-constexpr char kDrawShaderPrologue[] =
+constexpr char kDrawShaderHeader[] =
     "cbuffer Transform : register(b0) {\n"
     "    row_major float4x4 wvp[4];\n"
     "    float4 draw_flags;\n"
@@ -131,7 +131,131 @@ constexpr char kDrawShaderPrologue[] =
     "SamplerState guest_sampler : register(s0);\n"
     "Texture2D alpha_mask : register(t1);\n"
     "SamplerState mask_sampler : register(s1);\n"
-    "\n"
+    "\n";
+
+constexpr char kDrawShaderTexTransformPrologue[] =
+    "struct TexTransformData {\n"
+    "    row_major float4x4 tex_mat[4];\n"
+    "    float4 tex_flags;\n"
+    "    float4 tex_coord_idx;\n"
+    "};\n"
+    "cbuffer TexTransformUniforms : register(b2) {\n"
+    "    TexTransformData tt;\n"
+    "};\n";
+
+constexpr char kDrawShaderExtraStagePrologue[] =
+    "struct ExtraFragmentData {\n"
+    "    float4 ps_c0[8];\n"
+    "    float4 ps_c1[8];\n"
+    "    float4 ps_fc0;\n"
+    "    float4 ps_fc1;\n"
+    "    float4 tex_scale_01;\n"
+    "    float4 tex_scale_23;\n"
+    "    float4 tex_bound;\n"
+    "    float4 bump_mat[4];\n"
+    "    float4 bump_lum[4];\n"
+    "    float4 ff_color[4];\n"
+    "    float4 ff_alpha[4];\n"
+    "};\n"
+    "cbuffer ExtraFragmentUniforms : register(b1) {\n"
+    "    ExtraFragmentData ef;\n"
+    "};\n"
+    "Texture2D stage2_tex : register(t2);\n"
+    "SamplerState stage2_sampler : register(s2);\n"
+    "Texture2D stage3_tex : register(t3);\n"
+    "SamplerState stage3_sampler : register(s3);\n";
+
+constexpr char kDrawShaderFixedStageHelpers[] =
+    "float4 ff_select_arg(int arg, float4 cur, float4 diff, float4 tex, float4 tfac, float3 spec) {\n"
+    "    int base = arg & 15;\n"
+    "    float4 v = cur;\n"
+    "    if (base == 0) v = diff;\n"
+    "    else if (base == 1) v = cur;\n"
+    "    else if (base == 2) v = tex;\n"
+    "    else if (base == 3) v = tfac;\n"
+    "    else if (base == 4) v = float4(spec, 1.0f);\n"
+    "    if ((arg & 16) != 0) v = 1.0f - v;\n"
+    "    if ((arg & 32) != 0) v = v.aaaa;\n"
+    "    return v;\n"
+    "}\n"
+    "float3 ff_eval_rgb(int op, float4 a1, float4 a2, float4 cur, float4 diff, float4 tex, float4 tfac) {\n"
+    "    if (op == 2) return a1.rgb;\n"
+    "    if (op == 3) return a2.rgb;\n"
+    "    if (op == 4) return a1.rgb * a2.rgb;\n"
+    "    if (op == 5) return saturate(a1.rgb * a2.rgb * 2.0f);\n"
+    "    if (op == 6) return saturate(a1.rgb * a2.rgb * 4.0f);\n"
+    "    if (op == 7) return saturate(a1.rgb + a2.rgb);\n"
+    "    if (op == 8) return saturate(a1.rgb + a2.rgb - 0.5f);\n"
+    "    if (op == 9) return saturate((a1.rgb + a2.rgb - 0.5f) * 2.0f);\n"
+    "    if (op == 10) return saturate(a1.rgb - a2.rgb);\n"
+    "    if (op == 11) return saturate(a1.rgb + a2.rgb - a1.rgb * a2.rgb);\n"
+    "    if (op == 12) return lerp(a2.rgb, a1.rgb, diff.a);\n"
+    "    if (op == 13) return lerp(a2.rgb, a1.rgb, cur.a);\n"
+    "    if (op == 14) return lerp(a2.rgb, a1.rgb, tex.a);\n"
+    "    if (op == 15) return lerp(a2.rgb, a1.rgb, tfac.a);\n"
+    "    if (op == 16) return saturate(a1.rgb + a2.rgb * (1.0f - tex.a));\n"
+    "    if (op == 17) return saturate(a1.rgb + a1.a * a2.rgb);\n"
+    "    if (op == 18) return saturate(a1.rgb * a2.rgb + a1.aaa);\n"
+    "    if (op == 19) return saturate((1.0f - a1.a) * a2.rgb + a1.rgb);\n"
+    "    if (op == 20) return saturate((1.0f - a1.rgb) * a2.rgb + a1.aaa);\n"
+    "    if (op == 21) return saturate(dot(a1.rgb * 2.0f - 1.0f, a2.rgb * 2.0f - 1.0f)).xxx;\n"
+    "    return a1.rgb * a2.rgb;\n"
+    "}\n"
+    "float ff_eval_alpha(int op, float4 a1, float4 a2, float4 cur, float4 diff, float4 tex, float4 tfac) {\n"
+    "    if (op <= 1) return cur.a;\n"
+    "    if (op == 2) return a1.a;\n"
+    "    if (op == 3) return a2.a;\n"
+    "    if (op == 4) return a1.a * a2.a;\n"
+    "    if (op == 5) return saturate(a1.a * a2.a * 2.0f);\n"
+    "    if (op == 6) return saturate(a1.a * a2.a * 4.0f);\n"
+    "    if (op == 7) return saturate(a1.a + a2.a);\n"
+    "    if (op == 8) return saturate(a1.a + a2.a - 0.5f);\n"
+    "    if (op == 9) return saturate((a1.a + a2.a - 0.5f) * 2.0f);\n"
+    "    if (op == 10) return saturate(a1.a - a2.a);\n"
+    "    if (op == 11) return saturate(a1.a + a2.a - a1.a * a2.a);\n"
+    "    if (op == 12) return lerp(a2.a, a1.a, diff.a);\n"
+    "    if (op == 13) return lerp(a2.a, a1.a, cur.a);\n"
+    "    if (op == 14) return lerp(a2.a, a1.a, tex.a);\n"
+    "    if (op == 15) return lerp(a2.a, a1.a, tfac.a);\n"
+    "    if (op == 16) return saturate(a1.a + a2.a * (1.0f - tex.a));\n"
+    "    return a1.a * a2.a;\n"
+    "}\n";
+
+const char *programAttrHlslType(uint8_t type)
+{
+    switch (type) {
+    case 0x12u: return "float";
+    case 0x22u:
+    case 0x25u: return "float2";
+    case 0x32u: return "float3";
+    case 0x42u:
+    case 0x40u:
+    case 0x44u:
+    case 0x45u: return "float4";
+    case 0x21u: return "int2";
+    case 0x41u: return "int4";
+    default: return nullptr;
+    }
+}
+
+DXGI_FORMAT programAttrDxgiFormat(uint8_t type)
+{
+    switch (type) {
+    case 0x12u: return DXGI_FORMAT_R32_FLOAT;
+    case 0x22u: return DXGI_FORMAT_R32G32_FLOAT;
+    case 0x32u: return DXGI_FORMAT_R32G32B32_FLOAT;
+    case 0x42u: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    case 0x40u: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case 0x44u: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case 0x21u: return DXGI_FORMAT_R16G16_SINT;
+    case 0x41u: return DXGI_FORMAT_R16G16B16A16_SINT;
+    case 0x25u: return DXGI_FORMAT_R16G16_SNORM;
+    case 0x45u: return DXGI_FORMAT_R16G16B16A16_SNORM;
+    default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+constexpr char kDrawShaderWaterPrologue[] =
     /* Modern water. The surface is eight travelling waves in world X/Z with
        sharp crests (exp(sin - 1)) and deep-water speeds (sqrt k); a current
        advects them and narrows their directions around it. A wave too fine
@@ -220,6 +344,8 @@ constexpr char kDrawShaderPrologue[] =
    shader signature always agree. */
 void buildDrawShaderSource(
     const RecompD3dVertexLayout &layout,
+    const char *prologue,
+    bool use_extra_stages,
     char *out,
     size_t out_size)
 {
@@ -227,10 +353,21 @@ void buildDrawShaderSource(
         layout.normal_offset != RECOMP_D3D_FVF_ABSENT;
     const bool has_diffuse =
         layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT;
+    const bool has_specular =
+        layout.specular_offset != RECOMP_D3D_FVF_ABSENT;
     const bool has_texcoord =
         layout.texcoord_offset != RECOMP_D3D_FVF_ABSENT;
     const bool four_coords = layout.texcoord_count == 4u;
-    const char *extra_coords = four_coords
+    const bool three_coords = layout.texcoord_count == 3u;
+    const char *extra_coords_in = four_coords
+        ? "    float2 texcoord1 : TEXCOORD1;\n"
+          "    float2 texcoord2 : TEXCOORD2;\n"
+          "    float2 texcoord3 : TEXCOORD3;\n"
+        : three_coords
+        ? "    float2 texcoord1 : TEXCOORD1;\n"
+          "    float2 texcoord2 : TEXCOORD2;\n"
+        : layout.texcoord_count == 2u ? "    float2 texcoord1 : TEXCOORD1;\n" : "";
+    const char *extra_coords_out = four_coords
         ? "    float2 texcoord1 : TEXCOORD1;\n"
           "    float2 texcoord2 : TEXCOORD2;\n"
           "    float2 texcoord3 : TEXCOORD3;\n"
@@ -262,7 +399,7 @@ void buildDrawShaderSource(
         "%s"
         "struct VSIn {\n"
         "    %s position : POSITION;\n"
-        "%s%s%s%s%s"
+        "%s%s%s%s%s%s"
         "};\n"
         "struct VSOut {\n"
         "    float4 position : SV_POSITION;\n"
@@ -275,6 +412,8 @@ void buildDrawShaderSource(
         "};\n"
         "VSOut vs_main(VSIn input) {\n"
         "    VSOut output = (VSOut)0;\n"
+        "    output.fog = 1.0f;\n"
+        "%s"
         "%s"
         "%s"
         "%s"
@@ -282,7 +421,7 @@ void buildDrawShaderSource(
         "    output.reflection_coord = float2(0, 0);\n"
         "%s"
         /* Fog mode 1 linear (y = end, z = 1/(end-start)), 2 exp and 3 exp2 (y = density). */
-        "    if (fog_params.x > 0.5f) {\n"
+        "    if (fog_params.x > 0.5f && fog_params.x < 3.5f) {\n"
         "        float d = max(output.position.w, 0.0f);\n"
         "        float f = fog_params.x < 1.5f ? (fog_params.y - d) * fog_params.z\n"
         "            : fog_params.x < 2.5f ? exp(-d * fog_params.y)\n"
@@ -347,23 +486,27 @@ void buildDrawShaderSource(
         "    }\n"
         "    return shaded;\n"
         "}\n",
-        kDrawShaderPrologue,
+        prologue,
         layout.pretransformed ? "float4" : "float3",
         layout.blend_weight_count ? "    float3 weights : BLENDWEIGHT;\n" : "",
         has_normal ? "    float3 normal : NORMAL;\n" : "",
         has_diffuse ? "    float4 diffuse : COLOR0;\n" : "",
+        has_specular ? "    float4 specular : COLOR1;\n" : "",
         has_texcoord ? "    float2 texcoord : TEXCOORD0;\n" : "",
-        extra_coords,
-        extra_coords,
+        extra_coords_in,
+        extra_coords_out,
         position,
-        /* Guest vertex color when the stream has one; otherwise the normal
-           stands in so surfaces remain distinguishable. */
+        /* Guest vertex color when the stream has one; otherwise white for
+           programmable/multi-stage shading or the normal fallback. */
         has_diffuse
             ? "    output.color = input.diffuse;\n"
-            : (has_normal
-                   ? "    output.color = "
-                     "float4(abs(normalize(input.normal)), 1.0f);\n"
-                   : "    output.color = float4(0.75f, 0.75f, 0.78f, 1.0f);\n"),
+            : (use_extra_stages
+                   ? "    output.color = float4(1.0f, 1.0f, 1.0f, 1.0f);\n"
+                   : (has_normal
+                          ? "    output.color = "
+                            "float4(abs(normalize(input.normal)), 1.0f);\n"
+                          : "    output.color = float4(0.75f, 0.75f, 0.78f, 1.0f);\n")),
+        has_specular ? "    output.lit_specular = input.specular.rgb;\n" : "",
         has_texcoord
             ? "    output.texcoord = input.texcoord;\n"
             : "    output.texcoord = float2(0.0f, 0.0f);\n",
@@ -434,16 +577,27 @@ void releaseCom(T *&object)
 /* Compiled state for one FVF. */
 /* ponytail: 16 pipelines cover the measured ten-pipeline pool working set.
    Revisit the bound if another scene exceeds it and causes compilation churn. */
-constexpr uint32_t kDrawPipelineSlots = 16u;
+constexpr uint32_t kDrawPipelineSlots = 64u;
+constexpr uint32_t kTexTransformFloats = 72u;
+constexpr uint32_t kExtraFragmentFloats = 148u;
 
 struct DrawPipeline {
     uint32_t fvf;
     uint32_t program_count;
     uint32_t program[136][4];
+    bool has_program_attrs;
+    RecompD3dProgramAttr program_attrs[16];
+    uint64_t program_attrs_hash;
+    bool has_pixel_shader;
+    RecompD3dPixelShader pixel_shader;
+    uint64_t pixel_shader_hash;
+    bool has_fixed_stages;
+    bool has_tex_transforms;
+    bool is_point_list;
     bool used;
     bool failed;
     ID3D11VertexShader *vertex_shader;
-    ID3D11PixelShader *pixel_shader;
+    ID3D11PixelShader *pixel_shader_obj;
     ID3D11InputLayout *input_layout;
 };
 
@@ -597,6 +751,8 @@ struct RecompD3dPresenter {
     ID3D11Buffer *draw_vertex_buffer = nullptr;
     ID3D11Buffer *draw_index_buffer = nullptr;
     ID3D11Buffer *draw_constant_buffer = nullptr;
+    ID3D11Buffer *tex_transform_buffer = nullptr;
+    ID3D11Buffer *extra_fragment_buffer = nullptr;
     /* A copy of the constants draw_constant_buffer holds, so a draw with
        unchanged constants keeps the buffer instead of uploading it again. */
     bool draw_constants_valid = false;
@@ -847,6 +1003,8 @@ void releaseGraphics(RecompD3dPresenter *presenter, bool keep_device = false)
     releaseSmaa(presenter);
     for (auto &state : presenter->draw_rasterizer_states) releaseCom(state);
     releaseCom(presenter->draw_constant_buffer);
+    releaseCom(presenter->tex_transform_buffer);
+    releaseCom(presenter->extra_fragment_buffer);
     presenter->draw_constants_valid = false;
     releaseCom(presenter->draw_index_buffer);
     releaseCom(presenter->draw_vertex_buffer);
@@ -854,7 +1012,7 @@ void releaseGraphics(RecompD3dPresenter *presenter, bool keep_device = false)
         DrawPipeline &pipeline = presenter->draw_pipelines[i];
 
         releaseCom(pipeline.input_layout);
-        releaseCom(pipeline.pixel_shader);
+        releaseCom(pipeline.pixel_shader_obj);
         releaseCom(pipeline.vertex_shader);
         pipeline.used = false;
     }
@@ -1534,9 +1692,9 @@ RecompD3dPresenterError bindTarget(
     presenter->target_scale_y = host_height / height;
 
     /* Clear can write a previously sampled target too. Switch the output
-       before rebinding t0 so sampling the previous output remains valid. */
-    ID3D11ShaderResourceView *no_texture = nullptr;
-    presenter->context->PSSetShaderResources(0u, 1u, &no_texture);
+       before rebinding t0..t3 so sampling the previous output remains valid. */
+    ID3D11ShaderResourceView *no_textures[4] = {};
+    presenter->context->PSSetShaderResources(0u, 4u, no_textures);
     presenter->context->OMSetRenderTargets(1u, &color_view, depth_view);
     const D3D11_VIEWPORT viewport = {
         0.0f, 0.0f, host_width, host_height,
@@ -1663,19 +1821,135 @@ bool compileDrawShader(
     return SUCCEEDED(result);
 }
 
-/* Builds the HLSL for one FVF, plus its vertex program when it has one. */
+/* Builds the HLSL for one FVF, plus its vertex/pixel program when it has one. */
 bool drawShaderSource(
     uint32_t fvf,
     const DrawPipeline &pipeline,
     RecompD3dVertexLayout &layout,
     std::string &compiled_source)
 {
-    if (!recomp_d3d_fvf_layout(fvf, &layout)) {
+    const bool use_extra_stages = pipeline.has_pixel_shader || pipeline.has_fixed_stages;
+    const bool emit_tc4 = pipeline.has_program_attrs || use_extra_stages || pipeline.has_tex_transforms;
+    const bool emit_water = !use_extra_stages && !pipeline.has_program_attrs;
+
+    if (pipeline.has_program_attrs) {
+        layout = {};
+        layout.normal_offset = RECOMP_D3D_FVF_ABSENT;
+        layout.diffuse_offset = RECOMP_D3D_FVF_ABSENT;
+        layout.specular_offset = RECOMP_D3D_FVF_ABSENT;
+        layout.texcoord_offset = RECOMP_D3D_FVF_ABSENT;
+    } else if (!recomp_d3d_fvf_layout(fvf, &layout)) {
         return false;
     }
 
-    char source[16384];
-    buildDrawShaderSource(layout, source, sizeof source);
+    std::string prologue = kDrawShaderHeader;
+    if (pipeline.has_tex_transforms && !pipeline.program_count) {
+        prologue += kDrawShaderTexTransformPrologue;
+    }
+    if (use_extra_stages) {
+        prologue += kDrawShaderExtraStagePrologue;
+        if (pipeline.has_fixed_stages && !pipeline.has_pixel_shader) {
+            prologue += kDrawShaderFixedStageHelpers;
+        }
+    } else {
+        prologue += kDrawShaderWaterPrologue;
+    }
+
+    if (pipeline.has_program_attrs) {
+        if (!pipeline.program_count) return false;
+        std::string vs_body;
+        if (!recomp_d3d_vertex_program_source_ex(
+                pipeline.program, pipeline.program_count,
+                pipeline.program_attrs, pipeline.is_point_list, vs_body)) {
+            return false;
+        }
+        std::string s = prologue;
+        s += "struct VSIn {\n";
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            const uint8_t t = pipeline.program_attrs[i].type;
+            if (t == 0u || t == 2u) continue;
+            const char *htype = programAttrHlslType(t);
+            if (!htype) return false;
+            s += "    " + std::string(htype) + " v" + std::to_string(i) + " : TEXCOORD" + std::to_string(i) + ";\n";
+        }
+        s += "};\n";
+        s += "struct VSOut {\n"
+             "    float4 position : SV_POSITION;\n"
+             "    float4 color : COLOR0;\n"
+             "    float2 texcoord : TEXCOORD0;\n"
+             "    float2 reflection_coord : TEXCOORD4;\n"
+             "    float2 program_q : TEXCOORD5;\n"
+             "    float3 lit_specular : TEXCOORD6;\n"
+             "    float fog : TEXCOORD7;\n"
+             "    float4 tc0 : TEXCOORD10;\n"
+             "    float4 tc1 : TEXCOORD11;\n"
+             "    float4 tc2 : TEXCOORD12;\n"
+             "    float4 tc3 : TEXCOORD13;\n"
+             "};\n";
+        s += "VSOut vs_main(VSIn input) {\n"
+             "    VSOut output = (VSOut)0;\n"
+             "    output.fog = 1.0f;\n" + vs_body +
+             "    return output;\n"
+             "}\n";
+        s += "float4 ps_main(VSOut input) : SV_TARGET {\n"
+             "    float4 shaded = input.color;\n";
+        if (pipeline.has_pixel_shader) {
+            std::string ps_body;
+            if (!recomp_d3d_pixel_program_hlsl_source(pipeline.pixel_shader, ps_body)) return false;
+            s += ps_body;
+        } else if (pipeline.has_fixed_stages) {
+            s += "    float2 _uv0 = input.tc0.xy / (abs(input.tc0.w) > 1e-6f ? input.tc0.w : 1.0f);\n"
+                 "    float2 _uv1 = input.tc1.xy / (abs(input.tc1.w) > 1e-6f ? input.tc1.w : 1.0f);\n"
+                 "    float2 _uv2 = input.tc2.xy / (abs(input.tc2.w) > 1e-6f ? input.tc2.w : 1.0f);\n"
+                 "    float2 _uv3 = input.tc3.xy / (abs(input.tc3.w) > 1e-6f ? input.tc3.w : 1.0f);\n"
+                 "    float4 _t[4];\n"
+                 "    _t[0] = ef.tex_bound.x > 0.5f ? guest_texture.Sample(guest_sampler, _uv0 * ef.tex_scale_01.xy) : float4(1, 1, 1, 1);\n"
+                 "    _t[1] = ef.tex_bound.y > 0.5f ? alpha_mask.Sample(mask_sampler, _uv1 * ef.tex_scale_01.zw) : float4(1, 1, 1, 1);\n"
+                 "    _t[2] = ef.tex_bound.z > 0.5f ? stage2_tex.Sample(stage2_sampler, _uv2 * ef.tex_scale_23.xy) : float4(1, 1, 1, 1);\n"
+                 "    _t[3] = ef.tex_bound.w > 0.5f ? stage3_tex.Sample(stage3_sampler, _uv3 * ef.tex_scale_23.zw) : float4(1, 1, 1, 1);\n"
+                 "    float4 _diff = (ef.ff_color[0].w > 0.5f) ? input.color : float4(1, 1, 1, 1);\n"
+                 "    float4 _cur = _diff;\n"
+                 "    [unroll] for (int _st = 0; _st < 4; ++_st) {\n"
+                 "        int _cop = (int)ef.ff_color[_st].x;\n"
+                 "        if (_cop <= 1) break;\n"
+                 "        float4 _ca1 = ff_select_arg((int)ef.ff_color[_st].y, _cur, _diff, _t[_st], texture_factor, input.lit_specular);\n"
+                 "        float4 _ca2 = ff_select_arg((int)ef.ff_color[_st].z, _cur, _diff, _t[_st], texture_factor, input.lit_specular);\n"
+                 "        int _aop = (int)ef.ff_alpha[_st].x;\n"
+                 "        float4 _aa1 = ff_select_arg((int)ef.ff_alpha[_st].y, _cur, _diff, _t[_st], texture_factor, input.lit_specular);\n"
+                 "        float4 _aa2 = ff_select_arg((int)ef.ff_alpha[_st].z, _cur, _diff, _t[_st], texture_factor, input.lit_specular);\n"
+                 "        float3 _nrgb = ff_eval_rgb(_cop, _ca1, _ca2, _cur, _diff, _t[_st], texture_factor);\n"
+                 "        float _na = ff_eval_alpha(_aop, _aa1, _aa2, _cur, _diff, _t[_st], texture_factor);\n"
+                 "        _cur = float4(_nrgb, _na);\n"
+                 "    }\n"
+                 "    shaded = _cur;\n"
+                 "    if (directional_flags.w > 0.5f) shaded.rgb += input.lit_specular;\n"
+                 "    if (fog_params.x > 0.5f) shaded.rgb = lerp(fog_color.rgb, shaded.rgb, input.fog);\n";
+        } else {
+            s += "    float2 _uv = input.tc0.xy / (abs(input.tc0.w) > 1e-6f ? input.tc0.w : 1.0f);\n"
+                 "    if (draw_flags.x > 0.5f) shaded *= guest_texture.Sample(guest_sampler, _uv * texture_flags.xy);\n"
+                 "    if (fog_params.x > 0.5f) shaded.rgb = lerp(fog_color.rgb, shaded.rgb, input.fog);\n";
+        }
+        s += "    if (draw_flags.y > 0.5f) {\n"
+             "        float alpha = round(saturate(shaded.a) * 255.0f);\n"
+             "        float ref = draw_flags.w;\n"
+             "        int func = (int)draw_flags.z;\n"
+             "        bool alpha_pass = func == 7 ||\n"
+             "            (func == 1 && alpha < ref) ||\n"
+             "            (func == 2 && alpha == ref) ||\n"
+             "            (func == 3 && alpha <= ref) ||\n"
+             "            (func == 4 && alpha > ref) ||\n"
+             "            (func == 5 && alpha != ref) ||\n"
+             "            (func == 6 && alpha >= ref);\n"
+             "        if (!alpha_pass) discard;\n"
+             "    }\n"
+             "    return shaded;\n"
+             "}\n";
+        compiled_source = std::move(s);
+        return true;
+    }
+
+    char source[24576];
+    buildDrawShaderSource(layout, prologue.c_str(), use_extra_stages, source, sizeof source);
     compiled_source = source;
     if (layout.normal_offset != RECOMP_D3D_FVF_ABSENT && !layout.pretransformed &&
         layout.diffuse_offset == RECOMP_D3D_FVF_ABSENT) {
@@ -1718,7 +1992,117 @@ bool drawShaderSource(
         if (uv == std::string::npos) return false;
         compiled_source.insert(uv, lighting);
     }
-    if (!layout.pretransformed && !pipeline.program_count &&
+    if (emit_tc4) {
+        const auto fields = compiled_source.find("    float fog : TEXCOORD7;\n");
+        if (fields == std::string::npos) return false;
+        compiled_source.insert(fields + std::strlen("    float fog : TEXCOORD7;\n"),
+            "    float4 tc0 : TEXCOORD10;\n"
+            "    float4 tc1 : TEXCOORD11;\n"
+            "    float4 tc2 : TEXCOORD12;\n"
+            "    float4 tc3 : TEXCOORD13;\n");
+
+        std::string tc_code;
+        tc_code += "    float2 _uv[4];\n";
+        tc_code += (layout.texcoord_offset != RECOMP_D3D_FVF_ABSENT)
+            ? "    _uv[0] = input.texcoord;\n" : "    _uv[0] = float2(0.0f, 0.0f);\n";
+        if (layout.texcoord_count == 4u) {
+            tc_code += "    _uv[1] = input.texcoord1; _uv[2] = input.texcoord2; _uv[3] = input.texcoord3;\n";
+        } else if (layout.texcoord_count == 3u) {
+            tc_code += "    _uv[1] = input.texcoord1; _uv[2] = input.texcoord2; _uv[3] = _uv[0];\n";
+        } else if (layout.texcoord_count == 2u) {
+            tc_code += "    _uv[1] = input.texcoord1; _uv[2] = _uv[0]; _uv[3] = _uv[0];\n";
+        } else {
+            tc_code += "    _uv[1] = _uv[0]; _uv[2] = _uv[0]; _uv[3] = _uv[0];\n";
+        }
+        if (pipeline.has_tex_transforms && !pipeline.program_count) {
+            tc_code +=
+                "    float4 _tcout[4];\n"
+                "    [unroll] for (int _s = 0; _s < 4; ++_s) {\n"
+                "        uint _tci = (uint)tt.tex_coord_idx[_s];\n"
+                "        float2 _base_uv = _uv[_tci & 3u];\n"
+                "        uint _tf = (uint)tt.tex_flags[_s];\n"
+                "        uint _cnt = _tf & 255u;\n"
+                "        if (_cnt >= 2u) {\n"
+                "            float4 _tr = mul(float4(_base_uv, 1.0f, 0.0f), tt.tex_mat[_s]);\n"
+                "            if ((_tf & 256u) != 0u) {\n"
+                "                if (_cnt == 3u) _tr = float4(_tr.xy, 0.0f, _tr.z);\n"
+                "            } else { _tr.w = 1.0f; }\n"
+                "            _tcout[_s] = _tr;\n"
+                "        } else {\n"
+                "            _tcout[_s] = float4(_base_uv, 0.0f, 1.0f);\n"
+                "        }\n"
+                "    }\n"
+                "    output.tc0 = _tcout[0]; output.tc1 = _tcout[1]; output.tc2 = _tcout[2]; output.tc3 = _tcout[3];\n"
+                "    output.texcoord = output.tc0.xy / (abs(output.tc0.w) > 1e-6f ? output.tc0.w : 1.0f);\n";
+        } else {
+            tc_code +=
+                "    output.tc0 = float4(_uv[0], 0.0f, 1.0f);\n"
+                "    output.tc1 = float4(_uv[1], 0.0f, 1.0f);\n"
+                "    output.tc2 = float4(_uv[2], 0.0f, 1.0f);\n"
+                "    output.tc3 = float4(_uv[3], 0.0f, 1.0f);\n";
+        }
+        const auto refl_at = compiled_source.find("    output.reflection_coord = float2(0, 0);\n");
+        if (refl_at == std::string::npos) return false;
+        compiled_source.insert(refl_at, tc_code);
+    }
+    if (use_extra_stages) {
+        const auto ps_begin = compiled_source.find("float4 ps_main(VSOut input) : SV_TARGET {\n");
+        if (ps_begin == std::string::npos) return false;
+        std::string ps_code =
+            "float4 ps_main(VSOut input) : SV_TARGET {\n"
+            "    float4 shaded = input.color;\n";
+        if (pipeline.has_pixel_shader) {
+            std::string ps_body;
+            if (!recomp_d3d_pixel_program_hlsl_source(pipeline.pixel_shader, ps_body)) return false;
+            ps_code += ps_body;
+        } else {
+            ps_code +=
+                "    float2 _uv0 = input.tc0.xy / (abs(input.tc0.w) > 1e-6f ? input.tc0.w : 1.0f);\n"
+                "    float2 _uv1 = input.tc1.xy / (abs(input.tc1.w) > 1e-6f ? input.tc1.w : 1.0f);\n"
+                "    float2 _uv2 = input.tc2.xy / (abs(input.tc2.w) > 1e-6f ? input.tc2.w : 1.0f);\n"
+                "    float2 _uv3 = input.tc3.xy / (abs(input.tc3.w) > 1e-6f ? input.tc3.w : 1.0f);\n"
+                "    float4 _t[4];\n"
+                "    _t[0] = ef.tex_bound.x > 0.5f ? guest_texture.Sample(guest_sampler, _uv0 * ef.tex_scale_01.xy) : float4(1, 1, 1, 1);\n"
+                "    _t[1] = ef.tex_bound.y > 0.5f ? alpha_mask.Sample(mask_sampler, _uv1 * ef.tex_scale_01.zw) : float4(1, 1, 1, 1);\n"
+                "    _t[2] = ef.tex_bound.z > 0.5f ? stage2_tex.Sample(stage2_sampler, _uv2 * ef.tex_scale_23.xy) : float4(1, 1, 1, 1);\n"
+                "    _t[3] = ef.tex_bound.w > 0.5f ? stage3_tex.Sample(stage3_sampler, _uv3 * ef.tex_scale_23.zw) : float4(1, 1, 1, 1);\n"
+                "    float4 _diff = (ef.ff_color[0].w > 0.5f) ? input.color : float4(1, 1, 1, 1);\n"
+                "    float4 _cur = _diff;\n"
+                "    [unroll] for (int _st = 0; _st < 4; ++_st) {\n"
+                "        int _cop = (int)ef.ff_color[_st].x;\n"
+                "        if (_cop <= 1) break;\n"
+                "        float4 _ca1 = ff_select_arg((int)ef.ff_color[_st].y, _cur, _diff, _t[_st], texture_factor, input.lit_specular);\n"
+                "        float4 _ca2 = ff_select_arg((int)ef.ff_color[_st].z, _cur, _diff, _t[_st], texture_factor, input.lit_specular);\n"
+                "        int _aop = (int)ef.ff_alpha[_st].x;\n"
+                "        float4 _aa1 = ff_select_arg((int)ef.ff_alpha[_st].y, _cur, _diff, _t[_st], texture_factor, input.lit_specular);\n"
+                "        float4 _aa2 = ff_select_arg((int)ef.ff_alpha[_st].z, _cur, _diff, _t[_st], texture_factor, input.lit_specular);\n"
+                "        float3 _nrgb = ff_eval_rgb(_cop, _ca1, _ca2, _cur, _diff, _t[_st], texture_factor);\n"
+                "        float _na = ff_eval_alpha(_aop, _aa1, _aa2, _cur, _diff, _t[_st], texture_factor);\n"
+                "        _cur = float4(_nrgb, _na);\n"
+                "    }\n"
+                "    shaded = _cur;\n"
+                "    if (directional_flags.w > 0.5f) shaded.rgb += input.lit_specular;\n"
+                "    if (fog_params.x > 0.5f) shaded.rgb = lerp(fog_color.rgb, shaded.rgb, input.fog);\n";
+        }
+        ps_code +=
+            "    if (draw_flags.y > 0.5f) {\n"
+            "        float alpha = round(saturate(shaded.a) * 255.0f);\n"
+            "        float ref = draw_flags.w;\n"
+            "        int func = (int)draw_flags.z;\n"
+            "        bool alpha_pass = func == 7 ||\n"
+            "            (func == 1 && alpha < ref) ||\n"
+            "            (func == 2 && alpha == ref) ||\n"
+            "            (func == 3 && alpha <= ref) ||\n"
+            "            (func == 4 && alpha > ref) ||\n"
+            "            (func == 5 && alpha != ref) ||\n"
+            "            (func == 6 && alpha >= ref);\n"
+            "        if (!alpha_pass) discard;\n"
+            "    }\n"
+            "    return shaded;\n"
+            "}\n";
+        compiled_source.replace(ps_begin, std::string::npos, ps_code);
+    }
+    if (emit_water && !layout.pretransformed && !pipeline.program_count &&
         layout.texcoord_offset != RECOMP_D3D_FVF_ABSENT) {
         /* Modern water: world position (and, from a mesh with normals, the
            game's own ripple tilt) to the pixel shader. It shades the surface
@@ -1908,50 +2292,71 @@ bool createDrawPipeline(
             pixel_blob->GetBufferPointer(),
             pixel_blob->GetBufferSize(),
             nullptr,
-            &pipeline.pixel_shader);
+            &pipeline.pixel_shader_obj);
     }
     if (SUCCEEDED(result)) {
-        D3D11_INPUT_ELEMENT_DESC elements[8]{};
+        D3D11_INPUT_ELEMENT_DESC elements[16]{};
         UINT count = 0u;
 
-        elements[count++] = {
-            "POSITION", 0u, layout.pretransformed
-                ? DXGI_FORMAT_R32G32B32A32_FLOAT : DXGI_FORMAT_R32G32B32_FLOAT, 0u,
-            layout.position_offset, D3D11_INPUT_PER_VERTEX_DATA, 0u};
-        if (layout.blend_weight_count != 0u) {
-            const DXGI_FORMAT formats[] = {
-                DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT,
-                DXGI_FORMAT_R32G32B32_FLOAT};
+        if (pipeline.has_program_attrs) {
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                const uint8_t t = pipeline.program_attrs[i].type;
+                if (t == 0u || t == 2u) continue;
+                const DXGI_FORMAT fmt = programAttrDxgiFormat(t);
+                if (fmt == DXGI_FORMAT_UNKNOWN) {
+                    result = E_INVALIDARG;
+                    break;
+                }
+                elements[count++] = {
+                    "TEXCOORD", i, fmt, 0u,
+                    pipeline.program_attrs[i].offset, D3D11_INPUT_PER_VERTEX_DATA, 0u};
+            }
+        } else {
             elements[count++] = {
-                "BLENDWEIGHT", 0u, formats[layout.blend_weight_count - 1u], 0u,
-                12u, D3D11_INPUT_PER_VERTEX_DATA, 0u};
+                "POSITION", 0u, layout.pretransformed
+                    ? DXGI_FORMAT_R32G32B32A32_FLOAT : DXGI_FORMAT_R32G32B32_FLOAT, 0u,
+                layout.position_offset, D3D11_INPUT_PER_VERTEX_DATA, 0u};
+            if (layout.blend_weight_count != 0u) {
+                const DXGI_FORMAT formats[] = {
+                    DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT,
+                    DXGI_FORMAT_R32G32B32_FLOAT};
+                elements[count++] = {
+                    "BLENDWEIGHT", 0u, formats[layout.blend_weight_count - 1u], 0u,
+                    12u, D3D11_INPUT_PER_VERTEX_DATA, 0u};
+            }
+            if (layout.normal_offset != RECOMP_D3D_FVF_ABSENT) {
+                elements[count++] = {
+                    "NORMAL", 0u, DXGI_FORMAT_R32G32B32_FLOAT, 0u,
+                    layout.normal_offset, D3D11_INPUT_PER_VERTEX_DATA, 0u};
+            }
+            if (layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT) {
+                /* Xbox diffuse is packed A8R8G8B8, so the BGRA host format
+                   delivers the channels in the order the shader expects. */
+                elements[count++] = {
+                    "COLOR", 0u, DXGI_FORMAT_B8G8R8A8_UNORM, 0u,
+                    layout.diffuse_offset, D3D11_INPUT_PER_VERTEX_DATA, 0u};
+            }
+            if (layout.specular_offset != RECOMP_D3D_FVF_ABSENT) {
+                elements[count++] = {
+                    "COLOR", 1u, DXGI_FORMAT_B8G8R8A8_UNORM, 0u,
+                    layout.specular_offset, D3D11_INPUT_PER_VERTEX_DATA, 0u};
+            }
+            const uint32_t texture_coords = layout.texcoord_count <= 4u
+                ? layout.texcoord_count : 1u;
+            for (uint32_t i = 0u; i < texture_coords; ++i) {
+                elements[count++] = {
+                    "TEXCOORD", i, DXGI_FORMAT_R32G32_FLOAT, 0u,
+                    layout.texcoord_offset + i * 8u, D3D11_INPUT_PER_VERTEX_DATA, 0u};
+            }
         }
-        if (layout.normal_offset != RECOMP_D3D_FVF_ABSENT) {
-            elements[count++] = {
-                "NORMAL", 0u, DXGI_FORMAT_R32G32B32_FLOAT, 0u,
-                layout.normal_offset, D3D11_INPUT_PER_VERTEX_DATA, 0u};
+        if (SUCCEEDED(result)) {
+            result = presenter->device->CreateInputLayout(
+                elements,
+                count,
+                vertex_blob->GetBufferPointer(),
+                vertex_blob->GetBufferSize(),
+                &pipeline.input_layout);
         }
-        if (layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT) {
-            /* Xbox diffuse is packed A8R8G8B8, so the BGRA host format
-               delivers the channels in the order the shader expects. */
-            elements[count++] = {
-                "COLOR", 0u, DXGI_FORMAT_B8G8R8A8_UNORM, 0u,
-                layout.diffuse_offset, D3D11_INPUT_PER_VERTEX_DATA, 0u};
-        }
-        const uint32_t texture_coords = layout.texcoord_count == 4u ? 4u
-            : layout.texcoord_count == 2u ? 2u
-            : (layout.texcoord_count != 0u ? 1u : 0u);
-        for (uint32_t i = 0u; i < texture_coords; ++i) {
-            elements[count++] = {
-                "TEXCOORD", i, DXGI_FORMAT_R32G32_FLOAT, 0u,
-                layout.texcoord_offset + i * 8u, D3D11_INPUT_PER_VERTEX_DATA, 0u};
-        }
-        result = presenter->device->CreateInputLayout(
-            elements,
-            count,
-            vertex_blob->GetBufferPointer(),
-            vertex_blob->GetBufferSize(),
-            &pipeline.input_layout);
     }
     releaseCom(vertex_blob);
     releaseCom(pixel_blob);
@@ -1963,7 +2368,7 @@ bool createDrawPipeline(
             static_cast<unsigned>(fvf),
             static_cast<unsigned long>(result));
         releaseCom(pipeline.input_layout);
-        releaseCom(pipeline.pixel_shader);
+        releaseCom(pipeline.pixel_shader_obj);
         releaseCom(pipeline.vertex_shader);
         return false;
     }
@@ -2008,6 +2413,18 @@ bool ensureSharedDrawState(RecompD3dPresenter *presenter)
     result = presenter->device->CreateBuffer(
         &constant_desc, nullptr, &presenter->draw_constant_buffer);
     presenter->draw_constants_valid = false;
+    if (FAILED(result)) {
+        return false;
+    }
+    constant_desc.ByteWidth = kTexTransformFloats * sizeof(float);
+    result = presenter->device->CreateBuffer(
+        &constant_desc, nullptr, &presenter->tex_transform_buffer);
+    if (FAILED(result)) {
+        return false;
+    }
+    constant_desc.ByteWidth = kExtraFragmentFloats * sizeof(float);
+    result = presenter->device->CreateBuffer(
+        &constant_desc, nullptr, &presenter->extra_fragment_buffer);
     if (FAILED(result)) {
         return false;
     }
@@ -2065,11 +2482,31 @@ const DrawPipeline *lookupDrawPipeline(
 {
     const uint32_t count = draw ? draw->program_count : 0u;
     if (count > 136u) return nullptr;
+    const bool has_program_attrs = draw && draw->has_program_attrs;
+    const uint64_t program_attrs_hash = has_program_attrs
+        ? recomp_d3d_program_attrs_hash(draw->program_attrs) : 0u;
+    const bool has_pixel_shader = draw && draw->pixel_shader.enabled;
+    const uint64_t pixel_shader_hash = has_pixel_shader
+        ? recomp_d3d_pixel_shader_hash(draw->pixel_shader) : 0u;
+    const bool has_fixed_stages = draw && draw->has_fixed_stages;
+    const bool has_tex_transforms = draw && draw->has_tex_transforms;
+    const bool is_point_list = draw && (draw->primitive_type == 1u);
+
     for (uint32_t i = 0u; i < presenter->draw_pipeline_count; ++i) {
         DrawPipeline &pipeline = presenter->draw_pipelines[i];
 
-        if (pipeline.used && pipeline.fvf == fvf && pipeline.program_count == count &&
-            (!count || std::memcmp(pipeline.program, draw->program, count * 16u) == 0)) {
+        if (pipeline.used &&
+            pipeline.fvf == fvf &&
+            pipeline.program_count == count &&
+            pipeline.has_program_attrs == has_program_attrs &&
+            pipeline.program_attrs_hash == program_attrs_hash &&
+            pipeline.has_pixel_shader == has_pixel_shader &&
+            pipeline.pixel_shader_hash == pixel_shader_hash &&
+            pipeline.has_fixed_stages == has_fixed_stages &&
+            pipeline.has_tex_transforms == has_tex_transforms &&
+            pipeline.is_point_list == is_point_list &&
+            (!count || std::memcmp(pipeline.program, draw->program, count * 16u) == 0) &&
+            (!has_program_attrs || std::memcmp(pipeline.program_attrs, draw->program_attrs, sizeof pipeline.program_attrs) == 0)) {
             return pipeline.failed ? nullptr : &pipeline;
         }
     }
@@ -2079,7 +2516,7 @@ const DrawPipeline *lookupDrawPipeline(
     DrawPipeline &pipeline =
         presenter->draw_pipelines[presenter->next_draw_pipeline_slot];
     releaseCom(pipeline.input_layout);
-    releaseCom(pipeline.pixel_shader);
+    releaseCom(pipeline.pixel_shader_obj);
     releaseCom(pipeline.vertex_shader);
     presenter->next_draw_pipeline_slot =
         (presenter->next_draw_pipeline_slot + 1u) % kDrawPipelineSlots;
@@ -2089,6 +2526,23 @@ const DrawPipeline *lookupDrawPipeline(
     pipeline.fvf = fvf;
     pipeline.program_count = count;
     if (count) std::memcpy(pipeline.program, draw->program, count * 16u);
+    pipeline.has_program_attrs = has_program_attrs;
+    if (has_program_attrs) {
+        std::memcpy(pipeline.program_attrs, draw->program_attrs, sizeof pipeline.program_attrs);
+    } else {
+        std::memset(pipeline.program_attrs, 0, sizeof pipeline.program_attrs);
+    }
+    pipeline.program_attrs_hash = program_attrs_hash;
+    pipeline.has_pixel_shader = has_pixel_shader;
+    if (has_pixel_shader) {
+        pipeline.pixel_shader = draw->pixel_shader;
+    } else {
+        std::memset(&pipeline.pixel_shader, 0, sizeof pipeline.pixel_shader);
+    }
+    pipeline.pixel_shader_hash = pixel_shader_hash;
+    pipeline.has_fixed_stages = has_fixed_stages;
+    pipeline.has_tex_transforms = has_tex_transforms;
+    pipeline.is_point_list = is_point_list;
     pipeline.used = true;
     pipeline.failed = !createDrawPipeline(presenter, fvf, pipeline);
     return pipeline.failed ? nullptr : &pipeline;
@@ -3103,8 +3557,17 @@ RecompD3dPresenterError submitDraw(
         return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
     }
 
-    RecompD3dVertexLayout layout;
-    if (!recomp_d3d_fvf_layout(draw.fvf, &layout) ||
+    RecompD3dVertexLayout layout{};
+    if (draw.has_program_attrs) {
+        layout.stride = draw.vertex_stride;
+        layout.normal_offset = RECOMP_D3D_FVF_ABSENT;
+        layout.diffuse_offset = RECOMP_D3D_FVF_ABSENT;
+        layout.specular_offset = RECOMP_D3D_FVF_ABSENT;
+        layout.texcoord_offset = RECOMP_D3D_FVF_ABSENT;
+        if (!draw.program_count) {
+            return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        }
+    } else if (!recomp_d3d_fvf_layout(draw.fvf, &layout) ||
         layout.stride > draw.vertex_stride ||
         (!layout.pretransformed && !draw.has_transform && !draw.program_count) ||
         (draw.blend_weight_count != 0u &&
@@ -3114,6 +3577,9 @@ RecompD3dPresenterError submitDraw(
 
     D3D11_PRIMITIVE_TOPOLOGY topology;
     switch (draw.primitive_type) {
+    case 1u:
+        topology = D3D11_PRIMITIVE_TOPOLOGY_POINTLIST;
+        break;
     case 2u:
         if (draw.index_count < 2u || draw.index_count % 2u != 0u)
             return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
@@ -3189,17 +3655,23 @@ RecompD3dPresenterError submitDraw(
     }
 
     const UINT index_size = draw_index_count * 2u;
+    const bool use_extra_stages = draw.pixel_shader.enabled || draw.has_fixed_stages;
     ID3D11ShaderResourceView *texture_view =
         draw.has_texture ? lookupTexture(presenter, draw) : nullptr;
-    /* A second cache lookup can evict the first entry. Keep its view alive
+    /* A second cache lookup can evict an earlier entry. Keep views alive
        until the context takes its own reference. */
     const bool has_second_texture = draw.has_alpha_mask || draw.has_reflection ||
-        draw.program_alpha_mask || draw.stage1_alpha;
+        draw.program_alpha_mask || draw.stage1_alpha || use_extra_stages;
     if (has_second_texture && texture_view != nullptr) texture_view->AddRef();
     const auto release_view = [](ID3D11ShaderResourceView *view) { if (view) view->Release(); };
     std::unique_ptr<ID3D11ShaderResourceView, decltype(release_view)> retained(
         has_second_texture ? texture_view : nullptr, release_view);
+    std::unique_ptr<ID3D11ShaderResourceView, decltype(release_view)> retained1(nullptr, release_view);
+    std::unique_ptr<ID3D11ShaderResourceView, decltype(release_view)> retained2(nullptr, release_view);
+    std::unique_ptr<ID3D11ShaderResourceView, decltype(release_view)> retained3(nullptr, release_view);
     ID3D11ShaderResourceView *mask_view = nullptr;
+    ID3D11ShaderResourceView *stage2_view = nullptr;
+    ID3D11ShaderResourceView *stage3_view = nullptr;
     if (draw.has_alpha_mask) {
         if (layout.texcoord_count != 2u) return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
         RecompD3dPresenterDrawCommand mask{};
@@ -3231,6 +3703,31 @@ RecompD3dPresenterError submitDraw(
         mask.texture_byte_count = draw.alpha_mask_byte_count;
         mask_view = lookupTexture(presenter, mask);
         if (mask_view == nullptr || texture_view == nullptr) return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+    }
+    if (use_extra_stages && !draw.has_alpha_mask && !draw.has_reflection &&
+        !draw.program_alpha_mask && !draw.stage1_alpha) {
+        const auto lookup_stage = [&](uint32_t idx) -> ID3D11ShaderResourceView * {
+            const auto &st = draw.extra_textures[idx];
+            if (!st.has_texture) return nullptr;
+            const RenderTargetEntry *sampled = findRenderTarget(presenter, st.texture);
+            if (sampled != nullptr && sampled->render_view == color_view) return nullptr;
+            RecompD3dPresenterDrawCommand st_cmd{};
+            st_cmd.has_texture = true;
+            st_cmd.texture = st.texture;
+            st_cmd.texture_bytes = st.texture_bytes;
+            st_cmd.texture_byte_count = st.texture_byte_count;
+            st_cmd.palette_bytes = st.palette_bytes;
+            st_cmd.palette_byte_count = st.palette_byte_count;
+            ID3D11ShaderResourceView *v = lookupTexture(presenter, st_cmd);
+            if (v != nullptr) v->AddRef();
+            return v;
+        };
+        mask_view = lookup_stage(0u);
+        retained1.reset(mask_view);
+        stage2_view = lookup_stage(1u);
+        retained2.reset(stage2_view);
+        stage3_view = lookup_stage(2u);
+        retained3.reset(stage3_view);
     }
     if (draw.four_tap_filter && texture_view == nullptr) {
         return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
@@ -3341,7 +3838,7 @@ RecompD3dPresenterError submitDraw(
         std::memcpy(constants+332, light.view, sizeof light.view);
         std::memcpy(constants+336, light.stage, sizeof light.stage);
     }
-    if (draw.fog.mode != 0u && !draw.program_count) {
+    if (draw.fog.mode != 0u || draw.pixel_shader.enabled) {
         float *fog = draw_constants + 140 + 192 * 4 + 340;
         fog[0] = static_cast<float>(draw.fog.mode);
         fog[1] = draw.fog.mode == 1u ? draw.fog.end : draw.fog.density;
@@ -3351,7 +3848,7 @@ RecompD3dPresenterError submitDraw(
     recomp_d3d_quad_texcoord_clamp(draw.vertex_bytes, draw.vertex_stride,
         layout.pretransformed ? draw.vertex_count : 0u, layout.texcoord_offset,
         draw_constants + 140 + 192 * 4 + 340 + 8);
-    if (draw.water.enabled && !layout.pretransformed && !draw.program_count) {
+    if (draw.water.enabled && !layout.pretransformed && !draw.program_count && !use_extra_stages) {
         float *water = draw_constants + 140 + 192 * 4 + 340 + 12;
         const bool scene = recomp_d3d_water_constants(&draw, water) &&
             color_view == presenter->render_target_view && depth_view == presenter->depth_view;
@@ -3400,6 +3897,68 @@ RecompD3dPresenterError submitDraw(
         draw_constants[139] = 0.0f;
     }
 
+    if (!draw.program_count && draw.has_tex_transforms) {
+        float tt_buf[kTexTransformFloats]{};
+        std::memcpy(tt_buf, draw.tex_transforms, 64u * sizeof(float));
+        for (uint32_t st = 0u; st < 4u; ++st) {
+            tt_buf[64u + st] = static_cast<float>(draw.tex_transform_flags[st]);
+            tt_buf[68u + st] = static_cast<float>(draw.texcoord_index[st]);
+        }
+        if (!uploadBuffer(presenter, presenter->tex_transform_buffer, tt_buf, sizeof tt_buf)) {
+            return RECOMP_D3D_PRESENTER_HOST_FAILURE;
+        }
+    }
+    if (use_extra_stages) {
+        float ef_buf[kExtraFragmentFloats]{};
+        const auto unpack_argb = [](uint32_t c, float out[4]) {
+            out[0] = ((c >> 16u) & 0xffu) / 255.0f;
+            out[1] = ((c >> 8u) & 0xffu) / 255.0f;
+            out[2] = (c & 0xffu) / 255.0f;
+            out[3] = ((c >> 24u) & 0xffu) / 255.0f;
+        };
+        if (draw.pixel_shader.enabled) {
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                unpack_argb(draw.pixel_shader.constant0[i], &ef_buf[i * 4u]);
+                unpack_argb(draw.pixel_shader.constant1[i], &ef_buf[32u + i * 4u]);
+            }
+            unpack_argb(draw.pixel_shader.final_constant0, &ef_buf[64u]);
+            unpack_argb(draw.pixel_shader.final_constant1, &ef_buf[68u]);
+            for (uint32_t st = 0u; st < 4u; ++st) {
+                std::memcpy(&ef_buf[84u + st * 4u], draw.pixel_shader.bump_env_mat[st], 16u);
+                ef_buf[100u + st * 4u + 0u] = draw.pixel_shader.bump_env_scale[st];
+                ef_buf[100u + st * 4u + 1u] = draw.pixel_shader.bump_env_offset[st];
+            }
+        }
+        ef_buf[72] = (draw.texture.linear && draw.texture.width) ? (1.0f / draw.texture.width) : 1.0f;
+        ef_buf[73] = (draw.texture.linear && draw.texture.height) ? (1.0f / draw.texture.height) : 1.0f;
+        ef_buf[74] = (draw.extra_textures[0].texture.linear && draw.extra_textures[0].texture.width) ? (1.0f / draw.extra_textures[0].texture.width) : 1.0f;
+        ef_buf[75] = (draw.extra_textures[0].texture.linear && draw.extra_textures[0].texture.height) ? (1.0f / draw.extra_textures[0].texture.height) : 1.0f;
+        ef_buf[76] = (draw.extra_textures[1].texture.linear && draw.extra_textures[1].texture.width) ? (1.0f / draw.extra_textures[1].texture.width) : 1.0f;
+        ef_buf[77] = (draw.extra_textures[1].texture.linear && draw.extra_textures[1].texture.height) ? (1.0f / draw.extra_textures[1].texture.height) : 1.0f;
+        ef_buf[78] = (draw.extra_textures[2].texture.linear && draw.extra_textures[2].texture.width) ? (1.0f / draw.extra_textures[2].texture.width) : 1.0f;
+        ef_buf[79] = (draw.extra_textures[2].texture.linear && draw.extra_textures[2].texture.height) ? (1.0f / draw.extra_textures[2].texture.height) : 1.0f;
+        ef_buf[80] = (texture_view != nullptr) ? 1.0f : 0.0f;
+        ef_buf[81] = (mask_view != nullptr) ? 1.0f : 0.0f;
+        ef_buf[82] = (stage2_view != nullptr) ? 1.0f : 0.0f;
+        ef_buf[83] = (stage3_view != nullptr) ? 1.0f : 0.0f;
+        const bool has_vcol = draw.program_count > 0u ||
+                              layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT ||
+                              draw.directional.enabled;
+        for (uint32_t st = 0u; st < 4u; ++st) {
+            ef_buf[116u + st * 4u + 0u] = static_cast<float>(draw.fixed_stages[st].color_op);
+            ef_buf[116u + st * 4u + 1u] = static_cast<float>(draw.fixed_stages[st].color_arg1);
+            ef_buf[116u + st * 4u + 2u] = static_cast<float>(draw.fixed_stages[st].color_arg2);
+            ef_buf[116u + st * 4u + 3u] = has_vcol ? 1.0f : 0.0f;
+            ef_buf[132u + st * 4u + 0u] = static_cast<float>(draw.fixed_stages[st].alpha_op);
+            ef_buf[132u + st * 4u + 1u] = static_cast<float>(draw.fixed_stages[st].alpha_arg1);
+            ef_buf[132u + st * 4u + 2u] = static_cast<float>(draw.fixed_stages[st].alpha_arg2);
+            ef_buf[132u + st * 4u + 3u] = 0.0f;
+        }
+        if (!uploadBuffer(presenter, presenter->extra_fragment_buffer, ef_buf, sizeof ef_buf)) {
+            return RECOMP_D3D_PRESENTER_HOST_FAILURE;
+        }
+    }
+
     UINT index_offset = 0u;
     if (!uploadRing(presenter, &presenter->draw_index_buffer,
             presenter->draw_index_capacity, presenter->draw_index_used,
@@ -3418,19 +3977,45 @@ RecompD3dPresenterError submitDraw(
     presenter->context->VSSetShader(pipeline->vertex_shader, nullptr, 0u);
     presenter->context->VSSetConstantBuffers(
         0u, 1u, &presenter->draw_constant_buffer);
-    presenter->context->PSSetShader(pipeline->pixel_shader, nullptr, 0u);
+    if (!draw.program_count && draw.has_tex_transforms) {
+        presenter->context->VSSetConstantBuffers(
+            2u, 1u, &presenter->tex_transform_buffer);
+    }
+    presenter->context->PSSetShader(pipeline->pixel_shader_obj, nullptr, 0u);
     presenter->context->PSSetConstantBuffers(
         0u, 1u, &presenter->draw_constant_buffer);
-    ID3D11ShaderResourceView *views[] = {texture_view, mask_view};
-    presenter->context->PSSetShaderResources(0u, 2u, views);
-    ID3D11SamplerState *samplers[] = {
-        draw.four_tap_filter || draw.has_alpha_mask ||
-                (draw.program_count && (!draw.address_u || !draw.address_v))
-            ? presenter->filter_sampler
-            : lookupDrawSampler(presenter, draw.address_u, draw.address_v),
-        (draw.program_alpha_mask || draw.stage1_alpha)
-            ? presenter->program_mask_sampler : presenter->filter_sampler};
-    presenter->context->PSSetSamplers(0u, 2u, samplers);
+    if (use_extra_stages) {
+        presenter->context->PSSetConstantBuffers(
+            1u, 1u, &presenter->extra_fragment_buffer);
+        ID3D11ShaderResourceView *views[4] = {texture_view, mask_view, stage2_view, stage3_view};
+        presenter->context->PSSetShaderResources(0u, 4u, views);
+        ID3D11SamplerState *samplers[4] = {
+            draw.four_tap_filter || draw.has_alpha_mask ||
+                    (draw.program_count && !draw.has_program_attrs && (!draw.address_u || !draw.address_v))
+                ? presenter->filter_sampler
+                : lookupDrawSampler(presenter, draw.address_u, draw.address_v),
+            draw.extra_textures[0].has_texture
+                ? lookupDrawSampler(presenter, draw.extra_textures[0].address_u, draw.extra_textures[0].address_v)
+                : presenter->filter_sampler,
+            draw.extra_textures[1].has_texture
+                ? lookupDrawSampler(presenter, draw.extra_textures[1].address_u, draw.extra_textures[1].address_v)
+                : presenter->filter_sampler,
+            draw.extra_textures[2].has_texture
+                ? lookupDrawSampler(presenter, draw.extra_textures[2].address_u, draw.extra_textures[2].address_v)
+                : presenter->filter_sampler};
+        presenter->context->PSSetSamplers(0u, 4u, samplers);
+    } else {
+        ID3D11ShaderResourceView *views[] = {texture_view, mask_view};
+        presenter->context->PSSetShaderResources(0u, 2u, views);
+        ID3D11SamplerState *samplers[] = {
+            draw.four_tap_filter || draw.has_alpha_mask ||
+                    (draw.program_count && (!draw.address_u || !draw.address_v))
+                ? presenter->filter_sampler
+                : lookupDrawSampler(presenter, draw.address_u, draw.address_v),
+            (draw.program_alpha_mask || draw.stage1_alpha)
+                ? presenter->program_mask_sampler : presenter->filter_sampler};
+        presenter->context->PSSetSamplers(0u, 2u, samplers);
+    }
     presenter->context->RSSetState(presenter->draw_rasterizer_states[draw.cull_mode]);
     ID3D11DepthStencilState *depth_state = lookupDepthState(presenter, draw.depth);
     if (depth_state == nullptr) {

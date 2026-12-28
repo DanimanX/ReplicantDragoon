@@ -59,6 +59,8 @@ constexpr uint32_t kHeaderUniformFloats = 248u;  // water block, then fog_params
 constexpr uint32_t kLightingUniformFloats = kHeaderUniformFloats;
 constexpr uint32_t kTransformUniformFloats = 580u;
 constexpr uint32_t kProgramConstantFloats = 192u * 4u;
+constexpr uint32_t kTexTransformFloats = 72u;
+constexpr uint32_t kExtraFragmentFloats = 148u;
 constexpr uint32_t kNoProgramConstants = UINT32_MAX;
 
 constexpr uint32_t kBootDrawFvfs[] = {
@@ -111,6 +113,26 @@ struct TransformUniforms {
 
 struct ProgramConstants {
     float4 vc[192];
+};
+
+struct TexTransformUniforms {
+    float4x4 tex_mat[4];
+    float4 tex_flags;
+    float4 tex_coord_idx;
+};
+
+struct ExtraFragmentUniforms {
+    float4 ps_c0[8];
+    float4 ps_c1[8];
+    float4 ps_fc0;
+    float4 ps_fc1;
+    float4 tex_scale_01;
+    float4 tex_scale_23;
+    float4 tex_bound;
+    float4 bump_mat[4];
+    float4 bump_lum[4];
+    float4 ff_color[4];
+    float4 ff_alpha[4];
 };
 
 // Modern water, as in the D3D11 presenter: eight sharp-crested travelling waves advected by a current
@@ -549,8 +571,13 @@ struct QueuedDraw {
     int32_t base_vertex = 0;
     SDL_GPUTexture *texture = nullptr;
     SDL_GPUTexture *mask_texture = nullptr;
+    SDL_GPUTexture *stage2_texture = nullptr;
+    SDL_GPUTexture *stage3_texture = nullptr;
     SDL_GPUSampler *sampler0 = nullptr;
     SDL_GPUSampler *sampler1 = nullptr;
+    SDL_GPUSampler *sampler2 = nullptr;
+    SDL_GPUSampler *sampler3 = nullptr;
+    bool use_extra_stages = false;
     uint32_t constant_color = 0;
     // D3D8 constant alpha: all four blend constants take the color's alpha.
     bool constant_alpha = false;
@@ -560,7 +587,10 @@ struct QueuedDraw {
     uint32_t uniform_offset = 0;
     uint32_t vs_uniform_size = 0;
     uint32_t fs_uniform_size = 0;
-    uint32_t program_offset = 0;
+    uint32_t program_offset = kNoProgramConstants;
+    uint32_t vs_extra_size = 0;
+    uint32_t fs_extra_offset = kNoProgramConstants;
+    uint32_t fs_extra_size = 0;
     // Modern water: this draw reads the scene textures, or also renders into water_depth.
     bool water_scene = false;
     SDL_GPUGraphicsPipeline *water_depth_pipeline = nullptr;
@@ -588,6 +618,11 @@ struct PipelineKey {
     uint32_t vertex_stride = 0;
     uint32_t program_count = 0;
     uint64_t program_hash = 0;
+    bool has_program_attrs = false;
+    uint64_t program_attrs_hash = 0;
+    uint64_t pixel_shader_hash = 0;
+    bool has_fixed_stages = false;
+    bool has_tex_transforms = false;
     SDL_GPUPrimitiveType primitive = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
     RecompD3dCullMode cull_mode = RECOMP_D3D_CULL_NONE;
     SDL_GPUTextureFormat color_format = SDL_GPU_TEXTUREFORMAT_INVALID;
@@ -617,6 +652,11 @@ struct PipelineKey {
                vertex_stride == o.vertex_stride &&
                program_count == o.program_count &&
                program_hash == o.program_hash &&
+               has_program_attrs == o.has_program_attrs &&
+               program_attrs_hash == o.program_attrs_hash &&
+               pixel_shader_hash == o.pixel_shader_hash &&
+               has_fixed_stages == o.has_fixed_stages &&
+               has_tex_transforms == o.has_tex_transforms &&
                primitive == o.primitive &&
                cull_mode == o.cull_mode &&
                color_format == o.color_format &&
@@ -644,6 +684,9 @@ struct PipelineKey {
 struct PipelineKeyHash {
     size_t operator()(const PipelineKey &k) const {
         size_t h = k.fvf ^ (static_cast<size_t>(k.vertex_stride) << 8) ^ (static_cast<size_t>(k.program_count) << 16) ^ k.program_hash;
+        h ^= k.program_attrs_hash * 0x9e3779b97f4a7c15ull;
+        h ^= k.pixel_shader_hash * 0xbf58476d1ce4e5b9ull;
+        h ^= (static_cast<size_t>(k.has_program_attrs) << 3) ^ (static_cast<size_t>(k.has_fixed_stages) << 5) ^ (static_cast<size_t>(k.has_tex_transforms) << 7);
         h ^= (static_cast<size_t>(k.primitive) << 24) ^ (static_cast<size_t>(k.cull_mode) << 28);
         h ^= (static_cast<size_t>(k.color_format) << 4) ^ (static_cast<size_t>(k.depth_format) << 12);
         h ^= (static_cast<size_t>(k.sample_count) << 30);
@@ -1412,17 +1455,27 @@ SDL_GPUTransferBuffer *acquireTexTransfer(RecompD3dPresenter *presenter, uint32_
     return presenter->tex_upload_transfer;
 }
 
-SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPresenterDrawCommand &draw)
+struct TextureView {
+    const RecompD3dTextureDesc *desc = nullptr;
+    const void *texture_bytes = nullptr;
+    uint32_t texture_byte_count = 0u;
+    const void *palette_bytes = nullptr;
+    uint32_t palette_byte_count = 0u;
+    bool is_backbuffer = false;
+    bool is_front_buffer = false;
+};
+
+SDL_GPUTexture *prepareTextureView(RecompD3dPresenter *presenter, const TextureView &view)
 {
-    const RecompD3dTextureDesc &desc = draw.texture;
-    if (!draw.has_texture || desc.data == 0u || desc.width == 0u || desc.height == 0u) {
+    if (!view.desc || view.desc->data == 0u || view.desc->width == 0u || view.desc->height == 0u) {
         return nullptr;
     }
-    if (draw.texture_is_backbuffer) {
+    const RecompD3dTextureDesc &desc = *view.desc;
+    if (view.is_backbuffer) {
         /* GetBackBuffer(-1) is the frame Present last showed, and Present
            refreshes it. As in the D3D11 presenter, the first read snapshots
            this frame into it. */
-        const bool front = draw.texture_is_front_buffer;
+        const bool front = view.is_front_buffer;
         SDL_GPUTexture *copy = front ? presenter->frontbuffer_copy : presenter->backbuffer_copy;
         if (front && presenter->frontbuffer_used) return copy;
 #ifdef __ANDROID__
@@ -1462,7 +1515,7 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
 
     // Fast-path L1 direct-mapped cache for already-verified static textures this frame:
     // skips findRenderTarget() + unordered_multimap lookup on >95% of 3D draw calls.
-    if (!linear_tex && !palettized && draw.texture_bytes != nullptr) {
+    if (!linear_tex && !palettized && view.texture_bytes != nullptr) {
         const auto &l1 = presenter->tex_l1[(desc.data >> 6u) & 31u];
         if (l1.data == desc.data && l1.slot < kTextureSlots) {
             TextureEntry &entry = presenter->textures[l1.slot];
@@ -1485,29 +1538,29 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
        past its end, nor uploaded from past the end of a transfer buffer. */
     if (compressed) {
         const uint32_t span = recomp_d3d_texture_compressed_mip_span(&desc);
-        if (span == 0u || span > draw.texture_byte_count) return nullptr;
+        if (span == 0u || span > view.texture_byte_count) return nullptr;
     }
     if (linear_tex) {
         const uint32_t bpp_bytes = desc.bits_per_pixel / 8u;
         if (desc.depth || bpp_bytes == 0u ||
-            desc.pitch < desc.width * bpp_bytes || draw.texture_bytes == nullptr ||
+            desc.pitch < desc.width * bpp_bytes || view.texture_bytes == nullptr ||
             static_cast<uint64_t>(desc.height - 1u) * desc.pitch + static_cast<uint64_t>(desc.width) * bpp_bytes >
-                draw.texture_byte_count) {
+                view.texture_byte_count) {
             return nullptr;
         }
     }
 
-    if (palettized && (draw.palette_bytes == nullptr || draw.palette_byte_count != kPaletteBytes)) {
+    if (palettized && (view.palette_bytes == nullptr || view.palette_byte_count != kPaletteBytes)) {
         return nullptr;
     }
 
     const auto cached = presenter->texture_index.equal_range(desc.data);
-    const bool fingerprinted = !linear_tex && draw.texture_bytes != nullptr;
+    const bool fingerprinted = !linear_tex && view.texture_bytes != nullptr;
     bool fingerprint_computed = false;
     uint64_t fingerprint = 0u;
     const auto get_fingerprint = [&]() -> uint64_t {
         if (!fingerprint_computed) {
-            fingerprint = textureFingerprint(draw.texture_bytes, draw.texture_byte_count);
+            fingerprint = textureFingerprint(view.texture_bytes, view.texture_byte_count);
             fingerprint_computed = true;
         }
         return fingerprint;
@@ -1517,7 +1570,7 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
         TextureEntry &entry = presenter->textures[it->second];
         if (entry.format_byte == desc.format_byte &&
             entry.width == desc.width && entry.height == desc.height && entry.mip_levels == levels &&
-            (!palettized || std::memcmp(entry.palette, draw.palette_bytes, kPaletteBytes) == 0)) {
+            (!palettized || std::memcmp(entry.palette, view.palette_bytes, kPaletteBytes) == 0)) {
             if (fingerprinted) {
                 // Within the same frame, static swizzled/compressed textures do not mutate;
                 // skip re-hashing 128 guest-RAM cache lines on every draw call.
@@ -1535,7 +1588,7 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
                     presenter->tex_l1[(desc.data >> 6u) & 31u] = {desc.data, it->second};
                 }
             }
-            if (linear_tex && draw.texture_bytes != nullptr && draw.texture_byte_count > 0u) {
+            if (linear_tex && view.texture_bytes != nullptr && view.texture_byte_count > 0u) {
                 const uint64_t fp = get_fingerprint();
                 if (entry.fingerprint != fp) {
                     // Queued draws sampled the old contents; record them before the upload.
@@ -1551,7 +1604,7 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
                         job.upload_h = desc.height;
                         job.upload_levels = 1u;
                         job.upload_data.resize(tbuf_size);
-                        unpackLinearTextureToBgra8(desc, static_cast<const uint8_t *>(draw.texture_bytes), job.upload_data.data());
+                        unpackLinearTextureToBgra8(desc, static_cast<const uint8_t *>(view.texture_bytes), job.upload_data.data());
                         {
                             std::lock_guard<std::mutex> lock(presenter->render_mutex);
                             presenter->render_queue.push_back(std::move(job));
@@ -1566,7 +1619,7 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
                     if (tbuf) {
                         void *map = SDL_MapGPUTransferBuffer(presenter->device, tbuf, true);
                         if (map) {
-                            unpackLinearTextureToBgra8(desc, static_cast<const uint8_t *>(draw.texture_bytes), static_cast<uint8_t *>(map));
+                            unpackLinearTextureToBgra8(desc, static_cast<const uint8_t *>(view.texture_bytes), static_cast<uint8_t *>(map));
                             SDL_UnmapGPUTransferBuffer(presenter->device, tbuf);
                             SDL_GPUCommandBuffer *cmdbuf = getCommandBuffer(presenter);
                             SDL_GPUCopyPass *cpass = SDL_BeginGPUCopyPass(cmdbuf);
@@ -1592,14 +1645,14 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
         (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT5 && !presenter->bc3_supported);
     const SDL_GPUTextureFormat format = (linear_tex || expand_a8 || decompress_dxt)
         ? SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM : hostTextureFormat(desc.format_byte);
-    if (format == SDL_GPU_TEXTUREFORMAT_INVALID || draw.texture_bytes == nullptr ||
-        draw.texture_byte_count == 0u || (desc.linear && !linear_tex)) {
+    if (format == SDL_GPU_TEXTUREFORMAT_INVALID || view.texture_bytes == nullptr ||
+        view.texture_byte_count == 0u || (desc.linear && !linear_tex)) {
         return nullptr;
     }
 
     std::vector<uint8_t> unswizzled;
-    const void *upload_bytes = draw.texture_bytes;
-    uint32_t upload_size = draw.texture_byte_count;
+    const void *upload_bytes = view.texture_bytes;
+    uint32_t upload_size = view.texture_byte_count;
 
     if (decompress_dxt) {
         size_t total_bgra = 0u;
@@ -1613,13 +1666,13 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
         }
         unswizzled.resize(total_bgra);
         const uint32_t block_bytes = (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1) ? 8u : 16u;
-        const auto *src_all = static_cast<const uint8_t *>(draw.texture_bytes);
+        const auto *src_all = static_cast<const uint8_t *>(view.texture_bytes);
         uint32_t cw = desc.width, ch = desc.height;
         size_t src_off = 0u, dst_off = 0u;
         for (uint32_t lvl = 0u; lvl < levels; ++lvl) {
             const size_t mip_src_bytes =
                 static_cast<size_t>((cw + 3u) / 4u) * ((ch + 3u) / 4u) * block_bytes;
-            if (src_off + mip_src_bytes > draw.texture_byte_count) break;
+            if (src_off + mip_src_bytes > view.texture_byte_count) break;
             decodeDxtMipToBgra8(desc.format_byte, src_all + src_off, unswizzled.data() + dst_off, cw, ch);
             src_off += mip_src_bytes;
             dst_off += static_cast<size_t>(cw) * ch * 4u;
@@ -1631,20 +1684,20 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
     } else if (linear_tex) {
         const size_t packed_size = static_cast<size_t>(desc.width) * desc.height * 4u;
         unswizzled.resize(packed_size);
-        unpackLinearTextureToBgra8(desc, static_cast<const uint8_t *>(draw.texture_bytes), unswizzled.data());
+        unpackLinearTextureToBgra8(desc, static_cast<const uint8_t *>(view.texture_bytes), unswizzled.data());
         upload_bytes = unswizzled.data();
         upload_size = static_cast<uint32_t>(packed_size);
     } else if (palettized) {
         const size_t texels = static_cast<size_t>(desc.width) * desc.height;
-        if (texels > draw.texture_byte_count) return nullptr;
+        if (texels > view.texture_byte_count) return nullptr;
         std::vector<uint8_t> indices(texels);
         if (!recomp_d3d_texture_unswizzle(
-                static_cast<const uint8_t *>(draw.texture_bytes),
+                static_cast<const uint8_t *>(view.texture_bytes),
                 indices.data(), desc.width, desc.height, 1u)) {
             return nullptr;
         }
         unswizzled.resize(texels * 4u);
-        const auto *palette = static_cast<const uint8_t *>(draw.palette_bytes);
+        const auto *palette = static_cast<const uint8_t *>(view.palette_bytes);
         for (size_t i = 0u; i < texels; ++i) {
             std::memcpy(unswizzled.data() + i * 4u, palette + indices[i] * 4u, 4u);
         }
@@ -1653,10 +1706,10 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
     } else if (isSwizzledTextureFormat(desc.format_byte) && !desc.linear) {
         const size_t texels = static_cast<size_t>(desc.width) * desc.height;
         const size_t texel_bytes = desc.bits_per_pixel / 8u;
-        if (texels * texel_bytes > draw.texture_byte_count) return nullptr;
+        if (texels * texel_bytes > view.texture_byte_count) return nullptr;
         unswizzled.resize(texels * texel_bytes);
         if (!recomp_d3d_texture_unswizzle(
-                static_cast<const uint8_t *>(draw.texture_bytes),
+                static_cast<const uint8_t *>(view.texture_bytes),
                 unswizzled.data(), desc.width, desc.height, static_cast<uint32_t>(texel_bytes))) {
             return nullptr;
         }
@@ -1783,7 +1836,7 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
     entry.fingerprint = (fingerprinted || linear_tex) ? get_fingerprint() : 0u;
     entry.last_verified_present = presenter->present_count;
     entry.texture = gpu_tex;
-    if (palettized) std::memcpy(entry.palette, draw.palette_bytes, kPaletteBytes);
+    if (palettized) std::memcpy(entry.palette, view.palette_bytes, kPaletteBytes);
 
     presenter->texture_index.insert({desc.data, slot});
     if (!linear_tex && !palettized) {
@@ -1794,44 +1847,267 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
     return gpu_tex;
 }
 
-std::string buildMslShader(const RecompD3dVertexLayout &layout, uint32_t fvf,
-                           uint32_t program_count, const uint32_t (*program_tokens)[4])
+SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPresenterDrawCommand &draw)
 {
-    const bool has_normal = layout.normal_offset != RECOMP_D3D_FVF_ABSENT;
-    const bool has_diffuse = layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT;
-    const bool has_texcoord = layout.texcoord_offset != RECOMP_D3D_FVF_ABSENT;
-    const bool four_coords = (layout.texcoord_count == 4u);
-    const bool two_coords = (layout.texcoord_count == 2u);
+    if (!draw.has_texture) return nullptr;
+    TextureView view{};
+    view.desc = &draw.texture;
+    view.texture_bytes = draw.texture_bytes;
+    view.texture_byte_count = draw.texture_byte_count;
+    view.palette_bytes = draw.palette_bytes;
+    view.palette_byte_count = draw.palette_byte_count;
+    view.is_backbuffer = draw.texture_is_backbuffer;
+    view.is_front_buffer = draw.texture_is_front_buffer;
+    return prepareTextureView(presenter, view);
+}
+
+struct ShaderDesc {
+    uint32_t fvf = 0;
+    uint32_t program_count = 0;
+    const uint32_t (*program_tokens)[4] = nullptr;
+    bool has_program_attrs = false;
+    const RecompD3dProgramAttr *program_attrs = nullptr;
+    bool has_pixel_shader = false;
+    const RecompD3dPixelShader *pixel_shader = nullptr;
+    bool has_fixed_stages = false;
+    bool has_tex_transforms = false;
+    bool is_point_list = false;
+};
+
+SDL_GPUVertexElementFormat programAttrElementFormat(uint8_t type)
+{
+    switch (type) {
+    case 0x12u: return SDL_GPU_VERTEXELEMENTFORMAT_FLOAT;
+    case 0x22u: return SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
+    case 0x32u: return SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
+    case 0x42u: return SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+    case 0x40u: return SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM;
+    case 0x44u: return SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM;
+    case 0x21u: return SDL_GPU_VERTEXELEMENTFORMAT_SHORT2;
+    case 0x41u: return SDL_GPU_VERTEXELEMENTFORMAT_SHORT4;
+    case 0x25u: return SDL_GPU_VERTEXELEMENTFORMAT_SHORT2_NORM;
+    case 0x45u: return SDL_GPU_VERTEXELEMENTFORMAT_SHORT4_NORM;
+    default: return SDL_GPU_VERTEXELEMENTFORMAT_INVALID;
+    }
+}
+
+const char *programAttrGlslType(uint8_t type)
+{
+    switch (type) {
+    case 0x12u: return "float";
+    case 0x22u:
+    case 0x25u: return "vec2";
+    case 0x32u: return "vec3";
+    case 0x42u:
+    case 0x40u:
+    case 0x44u:
+    case 0x45u: return "vec4";
+    case 0x21u: return "ivec2";
+    case 0x41u: return "ivec4";
+    default: return nullptr;
+    }
+}
+
+const char *programAttrMslType(uint8_t type)
+{
+    switch (type) {
+    case 0x12u: return "float";
+    case 0x22u:
+    case 0x25u: return "float2";
+    case 0x32u: return "float3";
+    case 0x42u:
+    case 0x40u:
+    case 0x44u:
+    case 0x45u: return "float4";
+    case 0x21u: return "int2";
+    case 0x41u: return "int4";
+    default: return nullptr;
+    }
+}
+
+void appendFixedStageHelperGlsl(std::string &s)
+{
+    s += R"(
+vec4 ff_select_arg(int arg, vec4 cur, vec4 diff, vec4 tex, vec4 tfac, vec3 spec) {
+    int base = arg & 15;
+    vec4 v = cur;
+    if (base == 0) v = diff;
+    else if (base == 1) v = cur;
+    else if (base == 2) v = tex;
+    else if (base == 3) v = tfac;
+    else if (base == 4) v = vec4(spec, 1.0);
+    if ((arg & 16) != 0) v = vec4(1.0) - v;
+    if ((arg & 32) != 0) v = v.aaaa;
+    return v;
+}
+vec3 ff_eval_rgb(int op, vec4 a1, vec4 a2, vec4 cur, vec4 diff, vec4 tex, vec4 tfac) {
+    if (op == 2) return a1.rgb;
+    if (op == 3) return a2.rgb;
+    if (op == 4) return a1.rgb * a2.rgb;
+    if (op == 5) return clamp(a1.rgb * a2.rgb * 2.0, 0.0, 1.0);
+    if (op == 6) return clamp(a1.rgb * a2.rgb * 4.0, 0.0, 1.0);
+    if (op == 7) return clamp(a1.rgb + a2.rgb, 0.0, 1.0);
+    if (op == 8) return clamp(a1.rgb + a2.rgb - vec3(0.5), 0.0, 1.0);
+    if (op == 9) return clamp((a1.rgb + a2.rgb - vec3(0.5)) * 2.0, 0.0, 1.0);
+    if (op == 10) return clamp(a1.rgb - a2.rgb, 0.0, 1.0);
+    if (op == 11) return clamp(a1.rgb + a2.rgb - a1.rgb * a2.rgb, 0.0, 1.0);
+    if (op == 12) return mix(a2.rgb, a1.rgb, diff.a);
+    if (op == 13) return mix(a2.rgb, a1.rgb, cur.a);
+    if (op == 14) return mix(a2.rgb, a1.rgb, tex.a);
+    if (op == 15) return mix(a2.rgb, a1.rgb, tfac.a);
+    if (op == 16) return clamp(a1.rgb + a2.rgb * (1.0 - tex.a), 0.0, 1.0);
+    if (op == 17) return clamp(a1.rgb + a1.a * a2.rgb, 0.0, 1.0);
+    if (op == 18) return clamp(a1.rgb * a2.rgb + vec3(a1.a), 0.0, 1.0);
+    if (op == 19) return clamp((1.0 - a1.a) * a2.rgb + a1.rgb, 0.0, 1.0);
+    if (op == 20) return clamp((1.0 - a1.rgb) * a2.rgb + vec3(a1.a), 0.0, 1.0);
+    if (op == 21) return vec3(clamp(dot(a1.rgb * 2.0 - 1.0, a2.rgb * 2.0 - 1.0), 0.0, 1.0));
+    return a1.rgb * a2.rgb;
+}
+float ff_eval_alpha(int op, vec4 a1, vec4 a2, vec4 cur, vec4 diff, vec4 tex, vec4 tfac) {
+    if (op <= 1) return cur.a;
+    if (op == 2) return a1.a;
+    if (op == 3) return a2.a;
+    if (op == 4) return a1.a * a2.a;
+    if (op == 5) return clamp(a1.a * a2.a * 2.0, 0.0, 1.0);
+    if (op == 6) return clamp(a1.a * a2.a * 4.0, 0.0, 1.0);
+    if (op == 7) return clamp(a1.a + a2.a, 0.0, 1.0);
+    if (op == 8) return clamp(a1.a + a2.a - 0.5, 0.0, 1.0);
+    if (op == 9) return clamp((a1.a + a2.a - 0.5) * 2.0, 0.0, 1.0);
+    if (op == 10) return clamp(a1.a - a2.a, 0.0, 1.0);
+    if (op == 11) return clamp(a1.a + a2.a - a1.a * a2.a, 0.0, 1.0);
+    if (op == 12) return mix(a2.a, a1.a, diff.a);
+    if (op == 13) return mix(a2.a, a1.a, cur.a);
+    if (op == 14) return mix(a2.a, a1.a, tex.a);
+    if (op == 15) return mix(a2.a, a1.a, tfac.a);
+    if (op == 16) return clamp(a1.a + a2.a * (1.0 - tex.a), 0.0, 1.0);
+    return a1.a * a2.a;
+}
+)";
+}
+
+void appendFixedStageHelperMsl(std::string &s)
+{
+    s += R"(
+float4 ff_select_arg(int arg, float4 cur, float4 diff, float4 tex, float4 tfac, float3 spec) {
+    int base = arg & 15;
+    float4 v = cur;
+    if (base == 0) v = diff;
+    else if (base == 1) v = cur;
+    else if (base == 2) v = tex;
+    else if (base == 3) v = tfac;
+    else if (base == 4) v = float4(spec, 1.0);
+    if ((arg & 16) != 0) v = float4(1.0) - v;
+    if ((arg & 32) != 0) v = v.aaaa;
+    return v;
+}
+float3 ff_eval_rgb(int op, float4 a1, float4 a2, float4 cur, float4 diff, float4 tex, float4 tfac) {
+    if (op == 2) return a1.rgb;
+    if (op == 3) return a2.rgb;
+    if (op == 4) return a1.rgb * a2.rgb;
+    if (op == 5) return saturate(a1.rgb * a2.rgb * 2.0);
+    if (op == 6) return saturate(a1.rgb * a2.rgb * 4.0);
+    if (op == 7) return saturate(a1.rgb + a2.rgb);
+    if (op == 8) return saturate(a1.rgb + a2.rgb - float3(0.5));
+    if (op == 9) return saturate((a1.rgb + a2.rgb - float3(0.5)) * 2.0);
+    if (op == 10) return saturate(a1.rgb - a2.rgb);
+    if (op == 11) return saturate(a1.rgb + a2.rgb - a1.rgb * a2.rgb);
+    if (op == 12) return mix(a2.rgb, a1.rgb, diff.a);
+    if (op == 13) return mix(a2.rgb, a1.rgb, cur.a);
+    if (op == 14) return mix(a2.rgb, a1.rgb, tex.a);
+    if (op == 15) return mix(a2.rgb, a1.rgb, tfac.a);
+    if (op == 16) return saturate(a1.rgb + a2.rgb * (1.0 - tex.a));
+    if (op == 17) return saturate(a1.rgb + a1.a * a2.rgb);
+    if (op == 18) return saturate(a1.rgb * a2.rgb + float3(a1.a));
+    if (op == 19) return saturate((1.0 - a1.a) * a2.rgb + a1.rgb);
+    if (op == 20) return saturate((1.0 - a1.rgb) * a2.rgb + float3(a1.a));
+    if (op == 21) return float3(saturate(dot(a1.rgb * 2.0 - 1.0, a2.rgb * 2.0 - 1.0)));
+    return a1.rgb * a2.rgb;
+}
+float ff_eval_alpha(int op, float4 a1, float4 a2, float4 cur, float4 diff, float4 tex, float4 tfac) {
+    if (op <= 1) return cur.a;
+    if (op == 2) return a1.a;
+    if (op == 3) return a2.a;
+    if (op == 4) return a1.a * a2.a;
+    if (op == 5) return saturate(a1.a * a2.a * 2.0);
+    if (op == 6) return saturate(a1.a * a2.a * 4.0);
+    if (op == 7) return saturate(a1.a + a2.a);
+    if (op == 8) return saturate(a1.a + a2.a - 0.5);
+    if (op == 9) return saturate((a1.a + a2.a - 0.5) * 2.0);
+    if (op == 10) return saturate(a1.a - a2.a);
+    if (op == 11) return saturate(a1.a + a2.a - a1.a * a2.a);
+    if (op == 12) return mix(a2.a, a1.a, diff.a);
+    if (op == 13) return mix(a2.a, a1.a, cur.a);
+    if (op == 14) return mix(a2.a, a1.a, tex.a);
+    if (op == 15) return mix(a2.a, a1.a, tfac.a);
+    if (op == 16) return saturate(a1.a + a2.a * (1.0 - tex.a));
+    return a1.a * a2.a;
+}
+)";
+}
+
+std::string buildMslShader(const RecompD3dVertexLayout &layout, const ShaderDesc &desc)
+{
+    const uint32_t program_count = desc.program_count;
+    const uint32_t (*program_tokens)[4] = desc.program_tokens;
+    const bool use_extra_stages = desc.has_pixel_shader || desc.has_fixed_stages;
+    const bool emit_tc4 = desc.has_program_attrs || use_extra_stages || desc.has_tex_transforms;
+    const bool has_normal = !desc.has_program_attrs && layout.normal_offset != RECOMP_D3D_FVF_ABSENT;
+    const bool has_diffuse = !desc.has_program_attrs && layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT;
+    const bool has_specular = !desc.has_program_attrs && layout.specular_offset != RECOMP_D3D_FVF_ABSENT;
+    const bool has_texcoord = !desc.has_program_attrs && layout.texcoord_offset != RECOMP_D3D_FVF_ABSENT;
+    const bool four_coords = !desc.has_program_attrs && (layout.texcoord_count == 4u);
+    const bool three_coords = !desc.has_program_attrs && (layout.texcoord_count == 3u);
+    const bool two_coords = !desc.has_program_attrs && (layout.texcoord_count == 2u);
 
     std::string s;
-    s.reserve(4096);
+    s.reserve(6144);
     s += kMslShaderPrologue;
+    if (desc.has_fixed_stages && !desc.has_pixel_shader) {
+        appendFixedStageHelperMsl(s);
+    }
 
     // VSIn
     s += "struct VSIn {\n";
-    s += layout.pretransformed ? "    float4 position [[attribute(0)]];\n" : "    float3 position [[attribute(0)]];\n";
-    if (layout.blend_weight_count == 1u) {
-        s += "    float weights [[attribute(1)]];\n";
-    } else if (layout.blend_weight_count == 2u) {
-        s += "    float2 weights [[attribute(1)]];\n";
-    } else if (layout.blend_weight_count == 3u) {
-        s += "    float3 weights [[attribute(1)]];\n";
-    }
-    if (has_normal) s += "    float3 normal [[attribute(2)]];\n";
-    if (has_diffuse) s += "    float4 diffuse [[attribute(3)]];\n";
-    if (has_texcoord) s += "    float2 texcoord [[attribute(4)]];\n";
-    if (four_coords) {
-        s += "    float2 texcoord1 [[attribute(5)]];\n";
-        s += "    float2 texcoord2 [[attribute(6)]];\n";
-        s += "    float2 texcoord3 [[attribute(7)]];\n";
-    } else if (two_coords) {
-        s += "    float2 texcoord1 [[attribute(5)]];\n";
+    if (desc.has_program_attrs && desc.program_attrs) {
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            const uint8_t t = desc.program_attrs[i].type;
+            if (t == 0u || t == 2u) continue;
+            const char *mtype = programAttrMslType(t);
+            if (!mtype) return {};
+            s += "    " + std::string(mtype) + " v" + std::to_string(i) + " [[attribute(" + std::to_string(i) + ")]];\n";
+        }
+    } else {
+        s += layout.pretransformed ? "    float4 position [[attribute(0)]];\n" : "    float3 position [[attribute(0)]];\n";
+        if (layout.blend_weight_count == 1u) {
+            s += "    float weights [[attribute(1)]];\n";
+        } else if (layout.blend_weight_count == 2u) {
+            s += "    float2 weights [[attribute(1)]];\n";
+        } else if (layout.blend_weight_count == 3u) {
+            s += "    float3 weights [[attribute(1)]];\n";
+        }
+        if (has_normal) s += "    float3 normal [[attribute(2)]];\n";
+        if (has_diffuse) s += "    float4 diffuse [[attribute(3)]];\n";
+        if (has_texcoord) s += "    float2 texcoord [[attribute(4)]];\n";
+        if (four_coords) {
+            s += "    float2 texcoord1 [[attribute(5)]];\n";
+            s += "    float2 texcoord2 [[attribute(6)]];\n";
+            s += "    float2 texcoord3 [[attribute(7)]];\n";
+        } else if (three_coords) {
+            s += "    float2 texcoord1 [[attribute(5)]];\n";
+            s += "    float2 texcoord2 [[attribute(6)]];\n";
+        } else if (two_coords) {
+            s += "    float2 texcoord1 [[attribute(5)]];\n";
+        }
+        if (has_specular) s += "    float4 specular [[attribute(8)]];\n";
     }
     s += "};\n";
 
     // VSOut
     s += "struct VSOut {\n";
     s += "    float4 position [[position]];\n";
+    if (desc.is_point_list) {
+        s += "    float point_size [[point_size]];\n";
+    }
     s += "    float4 color [[user(col0)]];\n";
     s += "    float2 texcoord [[user(uv0)]];\n";
     s += "    float2 reflection_coord [[user(refl_uv)]];\n";
@@ -1849,19 +2125,34 @@ std::string buildMslShader(const RecompD3dVertexLayout &layout, uint32_t fvf,
     if (program_count) {
         s += "    float2 program_q [[user(prog_q)]];\n";
     }
+    if (emit_tc4) {
+        s += "    float4 tc0 [[user(tc0)]];\n";
+        s += "    float4 tc1 [[user(tc1)]];\n";
+        s += "    float4 tc2 [[user(tc2)]];\n";
+        s += "    float4 tc3 [[user(tc3)]];\n";
+    }
     s += "};\n";
 
     // vs_main
-    s += program_count
-        ? "vertex VSOut vs_main(VSIn in [[stage_in]], constant TransformUniforms &u [[buffer(0)]],\n"
-          "                    constant ProgramConstants &pc [[buffer(1)]]) {\n"
-        : "vertex VSOut vs_main(VSIn in [[stage_in]], constant TransformUniforms &u [[buffer(0)]]) {\n";
+    if (program_count) {
+        s += "vertex VSOut vs_main(VSIn in [[stage_in]], constant TransformUniforms &u [[buffer(0)]],\n"
+             "                    constant ProgramConstants &pc [[buffer(1)]]) {\n";
+    } else if (desc.has_tex_transforms) {
+        s += "vertex VSOut vs_main(VSIn in [[stage_in]], constant TransformUniforms &u [[buffer(0)]],\n"
+             "                    constant TexTransformUniforms &tt [[buffer(1)]]) {\n";
+    } else {
+        s += "vertex VSOut vs_main(VSIn in [[stage_in]], constant TransformUniforms &u [[buffer(0)]]) {\n";
+    }
     s += "    VSOut out = {};\n";
+    s += "    out.fog = 1.0;\n";
 
     bool has_prog = false;
     if (program_count) {
         std::string prog_body;
-        if (recomp_d3d_vertex_program_msl_source(program_tokens, program_count, prog_body)) {
+        const bool ok = desc.has_program_attrs
+            ? recomp_d3d_vertex_program_msl_source_ex(program_tokens, program_count, desc.program_attrs, desc.is_point_list, prog_body)
+            : recomp_d3d_vertex_program_msl_source(program_tokens, program_count, prog_body);
+        if (ok) {
             s += prog_body;
             s += "    return out;\n";
             s += "}\n";
@@ -1945,12 +2236,15 @@ std::string buildMslShader(const RecompD3dVertexLayout &layout, uint32_t fvf,
             s += "        if (u.directional_flags.w > 0.5) out.color.a = u.directional_material.a;\n";
             s += "        out.lit_specular = saturate(spec);\n";
             s += "    } else {\n";
-            s += "        out.color = float4(abs(normalize(in.normal)), 1.0);\n";
+            s += use_extra_stages ? "        out.color = float4(1.0);\n" : "        out.color = float4(abs(normalize(in.normal)), 1.0);\n";
             s += "    }\n";
         } else {
-            s += "    out.color = float4(0.75, 0.75, 0.78, 1.0);\n";
+            s += use_extra_stages ? "    out.color = float4(1.0);\n" : "    out.color = float4(0.75, 0.75, 0.78, 1.0);\n";
         }
 
+        if (has_specular) {
+            s += "    out.lit_specular = in.specular.zyx;\n";
+        }
         s += has_texcoord ? "    out.texcoord = in.texcoord;\n" : "    out.texcoord = float2(0.0);\n";
         if (four_coords) {
             s += "    out.texcoord1 = in.texcoord1;\n";
@@ -1960,11 +2254,46 @@ std::string buildMslShader(const RecompD3dVertexLayout &layout, uint32_t fvf,
             s += "    out.texcoord1 = in.texcoord1;\n";
         }
 
+        if (emit_tc4) {
+            s += "    float2 _uv[4];\n";
+            s += has_texcoord ? "    _uv[0] = in.texcoord;\n" : "    _uv[0] = float2(0.0);\n";
+            if (four_coords) {
+                s += "    _uv[1] = in.texcoord1; _uv[2] = in.texcoord2; _uv[3] = in.texcoord3;\n";
+            } else if (three_coords) {
+                s += "    _uv[1] = in.texcoord1; _uv[2] = in.texcoord2; _uv[3] = _uv[0];\n";
+            } else if (two_coords) {
+                s += "    _uv[1] = in.texcoord1; _uv[2] = _uv[0]; _uv[3] = _uv[0];\n";
+            } else {
+                s += "    _uv[1] = _uv[0]; _uv[2] = _uv[0]; _uv[3] = _uv[0];\n";
+            }
+            if (desc.has_tex_transforms) {
+                s += "    float4 _tcout[4];\n";
+                s += "    for (int _s = 0; _s < 4; ++_s) {\n";
+                s += "        uint _tci = uint(tt.tex_coord_idx[_s]);\n";
+                s += "        float2 _base_uv = _uv[_tci & 3u];\n";
+                s += "        uint _tf = uint(tt.tex_flags[_s]);\n";
+                s += "        uint _cnt = _tf & 255u;\n";
+                s += "        if (_cnt >= 2u) {\n";
+                s += "            float4 _tr = tt.tex_mat[_s] * float4(_base_uv, 1.0, 0.0);\n";
+                s += "            if ((_tf & 256u) != 0u) {\n";
+                s += "                if (_cnt == 3u) _tr = float4(_tr.xy, 0.0, _tr.z);\n";
+                s += "            } else { _tr.w = 1.0; }\n";
+                s += "            _tcout[_s] = _tr;\n";
+                s += "        } else {\n";
+                s += "            _tcout[_s] = float4(_base_uv, 0.0, 1.0);\n";
+                s += "        }\n";
+                s += "    }\n";
+                s += "    out.tc0 = _tcout[0]; out.tc1 = _tcout[1]; out.tc2 = _tcout[2]; out.tc3 = _tcout[3];\n";
+                s += "    out.texcoord = out.tc0.xy / (abs(out.tc0.w) > 1e-6 ? out.tc0.w : 1.0);\n";
+            } else {
+                s += "    out.tc0 = float4(_uv[0], 0.0, 1.0);\n";
+                s += "    out.tc1 = float4(_uv[1], 0.0, 1.0);\n";
+                s += "    out.tc2 = float4(_uv[2], 0.0, 1.0);\n";
+                s += "    out.tc3 = float4(_uv[3], 0.0, 1.0);\n";
+            }
+        }
+
         s += "    out.reflection_coord = float2(0.0);\n";
-        /* Modern water's world position and, from normals that point up, the
-           game's own ripple tilt. The Forest creek's edge strip carries
-           sideways normals that made its texgen reflection jump (the seam
-           between creek tiles), so they are dropped. */
         if (has_texcoord && !layout.pretransformed) {
             s += "    out.water_pos = (u.water_world * float4(in.position, 1.0)).xyz;\n";
             if (has_normal) {
@@ -1999,9 +2328,7 @@ std::string buildMslShader(const RecompD3dVertexLayout &layout, uint32_t fvf,
                 s += "    }\n";
             }
         }
-        /* D3D8 table fog from clip w, as the D3D11 presenter computes it: mode 1
-           linear (y = end, z = 1/(end-start)), 2 exp and 3 exp2 (y = density). */
-        s += "    if (u.fog_params.x > 0.5) {\n";
+        s += "    if (u.fog_params.x > 0.5 && u.fog_params.x < 3.5) {\n";
         s += "        float d = max(out.position.w, 0.0);\n";
         s += "        float f = u.fog_params.x < 1.5 ? (u.fog_params.y - d) * u.fog_params.z\n";
         s += "            : u.fog_params.x < 2.5 ? exp(-d * u.fog_params.y)\n";
@@ -2013,6 +2340,72 @@ std::string buildMslShader(const RecompD3dVertexLayout &layout, uint32_t fvf,
     }
 
     // ps_main
+    if (use_extra_stages) {
+        s += "fragment float4 ps_main(VSOut in [[stage_in]],\n";
+        if (desc.is_point_list) {
+            s += "                        float2 pt_coord [[point_coord]],\n";
+        }
+        s += "                        constant TransformUniforms &u [[buffer(0)]],\n";
+        s += "                        constant ExtraFragmentUniforms &ef [[buffer(1)]],\n";
+        s += "                        texture2d<float> guest_texture [[texture(0)]],\n";
+        s += "                        sampler guest_sampler [[sampler(0)]],\n";
+        s += "                        texture2d<float> alpha_mask [[texture(1)]],\n";
+        s += "                        sampler mask_sampler [[sampler(1)]],\n";
+        s += "                        texture2d<float> stage2_tex [[texture(2)]],\n";
+        s += "                        sampler stage2_sampler [[sampler(2)]],\n";
+        s += "                        texture2d<float> stage3_tex [[texture(3)]],\n";
+        s += "                        sampler stage3_sampler [[sampler(3)]]) {\n";
+        s += "    float4 shaded = in.color;\n";
+        if (desc.has_pixel_shader && desc.pixel_shader) {
+            std::string ps_body;
+            if (!recomp_d3d_pixel_program_msl_source(*desc.pixel_shader, ps_body)) return {};
+            s += ps_body;
+        } else {
+            s += "    float2 _uv0 = " + std::string(desc.is_point_list ? "pt_coord" : "(in.tc0.xy / (abs(in.tc0.w) > 1e-6 ? in.tc0.w : 1.0))") + ";\n";
+            s += "    float2 _uv1 = in.tc1.xy / (abs(in.tc1.w) > 1e-6 ? in.tc1.w : 1.0);\n";
+            s += "    float2 _uv2 = in.tc2.xy / (abs(in.tc2.w) > 1e-6 ? in.tc2.w : 1.0);\n";
+            s += "    float2 _uv3 = " + std::string(desc.is_point_list ? "pt_coord" : "(in.tc3.xy / (abs(in.tc3.w) > 1e-6 ? in.tc3.w : 1.0))") + ";\n";
+            s += "    float4 _t[4];\n";
+            s += "    _t[0] = ef.tex_bound.x > 0.5 ? guest_texture.sample(guest_sampler, _uv0 * ef.tex_scale_01.xy) : float4(1.0);\n";
+            s += "    _t[1] = ef.tex_bound.y > 0.5 ? alpha_mask.sample(mask_sampler, _uv1 * ef.tex_scale_01.zw) : float4(1.0);\n";
+            s += "    _t[2] = ef.tex_bound.z > 0.5 ? stage2_tex.sample(stage2_sampler, _uv2 * ef.tex_scale_23.xy) : float4(1.0);\n";
+            s += "    _t[3] = ef.tex_bound.w > 0.5 ? stage3_tex.sample(stage3_sampler, _uv3 * ef.tex_scale_23.zw) : float4(1.0);\n";
+            s += "    float4 _diff = (ef.ff_color[0].w > 0.5) ? in.color : float4(1.0);\n";
+            s += "    float4 _cur = _diff;\n";
+            s += "    for (int _st = 0; _st < 4; ++_st) {\n";
+            s += "        int _cop = int(ef.ff_color[_st].x);\n";
+            s += "        if (_cop <= 1) break;\n";
+            s += "        float4 _ca1 = ff_select_arg(int(ef.ff_color[_st].y), _cur, _diff, _t[_st], u.texture_factor, in.lit_specular);\n";
+            s += "        float4 _ca2 = ff_select_arg(int(ef.ff_color[_st].z), _cur, _diff, _t[_st], u.texture_factor, in.lit_specular);\n";
+            s += "        int _aop = int(ef.ff_alpha[_st].x);\n";
+            s += "        float4 _aa1 = ff_select_arg(int(ef.ff_alpha[_st].y), _cur, _diff, _t[_st], u.texture_factor, in.lit_specular);\n";
+            s += "        float4 _aa2 = ff_select_arg(int(ef.ff_alpha[_st].z), _cur, _diff, _t[_st], u.texture_factor, in.lit_specular);\n";
+            s += "        float3 _nrgb = ff_eval_rgb(_cop, _ca1, _ca2, _cur, _diff, _t[_st], u.texture_factor);\n";
+            s += "        float _na = ff_eval_alpha(_aop, _aa1, _aa2, _cur, _diff, _t[_st], u.texture_factor);\n";
+            s += "        _cur = float4(_nrgb, _na);\n";
+            s += "    }\n";
+            s += "    shaded = _cur;\n";
+            s += "    if (u.directional_flags.w > 0.5) shaded.rgb += in.lit_specular;\n";
+            s += "    if (u.fog_params.x > 0.5) shaded.rgb = mix(u.fog_color.rgb, shaded.rgb, in.fog);\n";
+        }
+        s += "    if (u.draw_flags.y > 0.5) {\n";
+        s += "        float alpha = round(saturate(shaded.a) * 255.0);\n";
+        s += "        float ref = u.draw_flags.w;\n";
+        s += "        int func = int(u.draw_flags.z);\n";
+        s += "        bool alpha_pass = (func == 7) ||\n";
+        s += "            (func == 1 && alpha < ref) ||\n";
+        s += "            (func == 2 && alpha == ref) ||\n";
+        s += "            (func == 3 && alpha <= ref) ||\n";
+        s += "            (func == 4 && alpha > ref) ||\n";
+        s += "            (func == 5 && alpha != ref) ||\n";
+        s += "            (func == 6 && alpha >= ref);\n";
+        s += "        if (!alpha_pass) discard_fragment();\n";
+        s += "    }\n";
+        s += "    return shaded;\n";
+        s += "}\n";
+        return s;
+    }
+
     s += "fragment float4 ps_main(VSOut in [[stage_in]],\n";
     s += "                        constant TransformUniforms &u [[buffer(0)]],\n";
     s += "                        texture2d<float> guest_texture [[texture(0)]],\n";
@@ -2023,8 +2416,8 @@ std::string buildMslShader(const RecompD3dVertexLayout &layout, uint32_t fvf,
     s += "                        sampler scene_sampler [[sampler(2)]],\n";
     s += "                        depth2d<float> scene_depth [[texture(3)]]) {\n";
     if (program_count) {
-        s += "    in.texcoord /= in.program_q.x;\n";
-        s += "    if (u.reflection_flags.z > 0.5) in.reflection_coord /= in.program_q.y;\n";
+        s += "    in.texcoord /= (abs(in.program_q.x) > 1e-6 ? in.program_q.x : 1.0);\n";
+        s += "    if (u.reflection_flags.z > 0.5) in.reflection_coord /= (abs(in.program_q.y) > 1e-6 ? in.program_q.y : 1.0);\n";
     }
     s += "    float4 shaded = in.color;\n";
     s += "    float water_fresnel = 0.0, water_crest = 0.0;\n";
@@ -2323,15 +2716,21 @@ vec3 water_trace(vec3 p, vec3 r, vec2 pixel, out float hit) {
 }
 )";
 
-std::string buildGlslVertexShader(const RecompD3dVertexLayout &layout, uint32_t fvf,
-                                  uint32_t program_count, const uint32_t (*program_tokens)[4],
+std::string buildGlslVertexShader(const RecompD3dVertexLayout &layout, const ShaderDesc &desc,
                                   bool simple_water)
 {
-    const bool has_normal = layout.normal_offset != RECOMP_D3D_FVF_ABSENT;
-    const bool has_diffuse = layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT;
-    const bool has_texcoord = layout.texcoord_offset != RECOMP_D3D_FVF_ABSENT;
-    const bool four_coords = (layout.texcoord_count == 4u);
-    const bool two_coords = (layout.texcoord_count == 2u);
+    const uint32_t program_count = desc.program_count;
+    const uint32_t (*program_tokens)[4] = desc.program_tokens;
+    const bool use_extra_stages = desc.has_pixel_shader || desc.has_fixed_stages;
+    const bool emit_tc4 = desc.has_program_attrs || use_extra_stages || desc.has_tex_transforms;
+    const bool emit_water = !simple_water && !use_extra_stages && !desc.has_program_attrs;
+    const bool has_normal = !desc.has_program_attrs && layout.normal_offset != RECOMP_D3D_FVF_ABSENT;
+    const bool has_diffuse = !desc.has_program_attrs && layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT;
+    const bool has_specular = !desc.has_program_attrs && layout.specular_offset != RECOMP_D3D_FVF_ABSENT;
+    const bool has_texcoord = !desc.has_program_attrs && layout.texcoord_offset != RECOMP_D3D_FVF_ABSENT;
+    const bool four_coords = !desc.has_program_attrs && (layout.texcoord_count == 4u);
+    const bool three_coords = !desc.has_program_attrs && (layout.texcoord_count == 3u);
+    const bool two_coords = !desc.has_program_attrs && (layout.texcoord_count == 2u);
 
     std::string s;
     s.reserve(4096);
@@ -2339,31 +2738,51 @@ std::string buildGlslVertexShader(const RecompD3dVertexLayout &layout, uint32_t 
     s += kGlslUniformsVertex;
     if (program_count) {
         s += "layout(set = 1, binding = 1, std140) uniform ProgramConstants { vec4 vc[192]; } pc;\n";
+    } else if (desc.has_tex_transforms) {
+        s += "layout(set = 1, binding = 1, std140) uniform TexTransformUniforms {\n"
+             "    mat4 tex_mat[4];\n"
+             "    vec4 tex_flags;\n"
+             "    vec4 tex_coord_idx;\n"
+             "} tt;\n";
     }
 
-    if (layout.pretransformed) {
-        s += "layout(location = 0) in vec4 in_position;\n";
+    if (desc.has_program_attrs && desc.program_attrs) {
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            const uint8_t t = desc.program_attrs[i].type;
+            if (t == 0u || t == 2u) continue;
+            const char *gtype = programAttrGlslType(t);
+            if (!gtype) return {};
+            s += "layout(location = " + std::to_string(i) + ") in " + std::string(gtype) + " in_v" + std::to_string(i) + ";\n";
+        }
     } else {
-        s += "layout(location = 0) in vec3 in_position;\n";
-    }
+        if (layout.pretransformed) {
+            s += "layout(location = 0) in vec4 in_position;\n";
+        } else {
+            s += "layout(location = 0) in vec3 in_position;\n";
+        }
 
-    if (layout.blend_weight_count == 1u) {
-        s += "layout(location = 1) in float in_weights;\n";
-    } else if (layout.blend_weight_count == 2u) {
-        s += "layout(location = 1) in vec2 in_weights;\n";
-    } else if (layout.blend_weight_count == 3u) {
-        s += "layout(location = 1) in vec3 in_weights;\n";
-    }
+        if (layout.blend_weight_count == 1u) {
+            s += "layout(location = 1) in float in_weights;\n";
+        } else if (layout.blend_weight_count == 2u) {
+            s += "layout(location = 1) in vec2 in_weights;\n";
+        } else if (layout.blend_weight_count == 3u) {
+            s += "layout(location = 1) in vec3 in_weights;\n";
+        }
 
-    if (has_normal) s += "layout(location = 2) in vec3 in_normal;\n";
-    if (has_diffuse) s += "layout(location = 3) in vec4 in_diffuse;\n";
-    if (has_texcoord) s += "layout(location = 4) in vec2 in_texcoord;\n";
-    if (four_coords) {
-        s += "layout(location = 5) in vec2 in_texcoord1;\n";
-        s += "layout(location = 6) in vec2 in_texcoord2;\n";
-        s += "layout(location = 7) in vec2 in_texcoord3;\n";
-    } else if (two_coords) {
-        s += "layout(location = 5) in vec2 in_texcoord1;\n";
+        if (has_normal) s += "layout(location = 2) in vec3 in_normal;\n";
+        if (has_diffuse) s += "layout(location = 3) in vec4 in_diffuse;\n";
+        if (has_texcoord) s += "layout(location = 4) in vec2 in_texcoord;\n";
+        if (four_coords) {
+            s += "layout(location = 5) in vec2 in_texcoord1;\n";
+            s += "layout(location = 6) in vec2 in_texcoord2;\n";
+            s += "layout(location = 7) in vec2 in_texcoord3;\n";
+        } else if (three_coords) {
+            s += "layout(location = 5) in vec2 in_texcoord1;\n";
+            s += "layout(location = 6) in vec2 in_texcoord2;\n";
+        } else if (two_coords) {
+            s += "layout(location = 5) in vec2 in_texcoord1;\n";
+        }
+        if (has_specular) s += "layout(location = 8) in vec4 in_specular;\n";
     }
 
     s += "layout(location = 0) out vec4 v_color;\n";
@@ -2381,15 +2800,21 @@ std::string buildGlslVertexShader(const RecompD3dVertexLayout &layout, uint32_t 
     }
     s += "layout(location = 7) out vec3 v_lit_specular;\n";
     s += "layout(location = 8) out float v_fog;\n";
-    if (!simple_water) {
+    if (emit_water) {
         s += "layout(location = 9) out vec3 v_water_pos;\n";
         s += "layout(location = 10) out vec2 v_water_tilt;\n";
+    }
+    if (emit_tc4) {
+        s += "layout(location = 11) out vec4 v_tc0;\n";
+        s += "layout(location = 12) out vec4 v_tc1;\n";
+        s += "layout(location = 13) out vec4 v_tc2;\n";
+        s += "layout(location = 14) out vec4 v_tc3;\n";
     }
 
     s += "void main() {\n";
     s += "    v_lit_specular = vec3(0.0);\n";
     s += "    v_fog = 1.0;\n";
-    if (!simple_water) {
+    if (emit_water) {
         s += "    v_water_pos = vec3(0.0);\n";
         s += "    v_water_tilt = vec2(0.0);\n";
     }
@@ -2397,7 +2822,10 @@ std::string buildGlslVertexShader(const RecompD3dVertexLayout &layout, uint32_t 
     bool has_prog = false;
     if (program_count) {
         std::string prog_body;
-        if (recomp_d3d_vertex_program_glsl_source(program_tokens, program_count, prog_body)) {
+        const bool ok = desc.has_program_attrs
+            ? recomp_d3d_vertex_program_glsl_source_ex(program_tokens, program_count, desc.program_attrs, desc.is_point_list, prog_body)
+            : recomp_d3d_vertex_program_glsl_source(program_tokens, program_count, prog_body);
+        if (ok) {
             s += prog_body;
             s += "}\n";
             has_prog = true;
@@ -2481,12 +2909,15 @@ std::string buildGlslVertexShader(const RecompD3dVertexLayout &layout, uint32_t 
             s += "        if (u.directional_flags.w > 0.5) v_color.a = u.directional_material.a;\n";
             s += "        v_lit_specular = clamp(spec, 0.0, 1.0);\n";
             s += "    } else {\n";
-            s += "        v_color = vec4(abs(normalize(in_normal)), 1.0);\n";
+            s += use_extra_stages ? "        v_color = vec4(1.0);\n" : "        v_color = vec4(abs(normalize(in_normal)), 1.0);\n";
             s += "    }\n";
         } else {
-            s += "    v_color = vec4(0.75, 0.75, 0.78, 1.0);\n";
+            s += use_extra_stages ? "    v_color = vec4(1.0);\n" : "    v_color = vec4(0.75, 0.75, 0.78, 1.0);\n";
         }
 
+        if (has_specular) {
+            s += "    v_lit_specular = in_specular.zyx;\n";
+        }
         s += has_texcoord ? "    v_texcoord = in_texcoord;\n" : "    v_texcoord = vec2(0.0);\n";
         if (four_coords) {
             s += "    v_texcoord1 = in_texcoord1;\n";
@@ -2496,9 +2927,48 @@ std::string buildGlslVertexShader(const RecompD3dVertexLayout &layout, uint32_t 
             s += "    v_texcoord1 = in_texcoord1;\n";
         }
 
+        if (emit_tc4) {
+            s += "    vec2 _uv[4];\n";
+            s += has_texcoord ? "    _uv[0] = in_texcoord;\n" : "    _uv[0] = vec2(0.0);\n";
+            if (four_coords) {
+                s += "    _uv[1] = in_texcoord1; _uv[2] = in_texcoord2; _uv[3] = in_texcoord3;\n";
+            } else if (three_coords) {
+                s += "    _uv[1] = in_texcoord1; _uv[2] = in_texcoord2; _uv[3] = _uv[0];\n";
+            } else if (two_coords) {
+                s += "    _uv[1] = in_texcoord1; _uv[2] = _uv[0]; _uv[3] = _uv[0];\n";
+            } else {
+                s += "    _uv[1] = _uv[0]; _uv[2] = _uv[0]; _uv[3] = _uv[0];\n";
+            }
+            if (desc.has_tex_transforms) {
+                s += "    vec4 _tcout[4];\n";
+                s += "    for (int _s = 0; _s < 4; ++_s) {\n";
+                s += "        uint _tci = uint(tt.tex_coord_idx[_s]);\n";
+                s += "        vec2 _base_uv = _uv[_tci & 3u];\n";
+                s += "        uint _tf = uint(tt.tex_flags[_s]);\n";
+                s += "        uint _cnt = _tf & 255u;\n";
+                s += "        if (_cnt >= 2u) {\n";
+                s += "            vec4 _tr = tt.tex_mat[_s] * vec4(_base_uv, 1.0, 0.0);\n";
+                s += "            if ((_tf & 256u) != 0u) {\n";
+                s += "                if (_cnt == 3u) _tr = vec4(_tr.xy, 0.0, _tr.z);\n";
+                s += "            } else { _tr.w = 1.0; }\n";
+                s += "            _tcout[_s] = _tr;\n";
+                s += "        } else {\n";
+                s += "            _tcout[_s] = vec4(_base_uv, 0.0, 1.0);\n";
+                s += "        }\n";
+                s += "    }\n";
+                s += "    v_tc0 = _tcout[0]; v_tc1 = _tcout[1]; v_tc2 = _tcout[2]; v_tc3 = _tcout[3];\n";
+                s += "    v_texcoord = v_tc0.xy / (abs(v_tc0.w) > 1e-6 ? v_tc0.w : 1.0);\n";
+            } else {
+                s += "    v_tc0 = vec4(_uv[0], 0.0, 1.0);\n";
+                s += "    v_tc1 = vec4(_uv[1], 0.0, 1.0);\n";
+                s += "    v_tc2 = vec4(_uv[2], 0.0, 1.0);\n";
+                s += "    v_tc3 = vec4(_uv[3], 0.0, 1.0);\n";
+            }
+        }
+
         s += "    v_reflection_coord = vec2(0.0);\n";
         // As in the MSL source above.
-        if (!simple_water && has_texcoord && !layout.pretransformed) {
+        if (emit_water && has_texcoord && !layout.pretransformed) {
             s += "    v_water_pos = (u.water_world * vec4(in_position, 1.0)).xyz;\n";
             if (has_normal) {
                 s += "    vec3 water_normal = in_normal.x * u.water_world[0].xyz / dot(u.water_world[0].xyz, u.water_world[0].xyz)\n";
@@ -2532,7 +3002,7 @@ std::string buildGlslVertexShader(const RecompD3dVertexLayout &layout, uint32_t 
                 s += "    }\n";
             }
         }
-        s += "    if (u.fog_params.x > 0.5) {\n";
+        s += "    if (u.fog_params.x > 0.5 && u.fog_params.x < 3.5) {\n";
         s += "        float d = max(gl_Position.w, 0.0);\n";
         s += "        float f = u.fog_params.x < 1.5 ? (u.fog_params.y - d) * u.fog_params.z\n";
         s += "            : u.fog_params.x < 2.5 ? exp(-d * u.fog_params.y)\n";
@@ -2544,22 +3014,49 @@ std::string buildGlslVertexShader(const RecompD3dVertexLayout &layout, uint32_t 
     return s;
 }
 
-std::string buildGlslFragmentShader(const RecompD3dVertexLayout &layout, uint32_t fvf,
-                                    uint32_t program_count, bool simple_water)
+std::string buildGlslFragmentShader(const RecompD3dVertexLayout &layout, const ShaderDesc &desc,
+                                    bool simple_water)
 {
-    const bool has_diffuse = layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT;
-    const bool four_coords = (layout.texcoord_count == 4u);
-    const bool two_coords = (layout.texcoord_count == 2u);
+    const uint32_t program_count = desc.program_count;
+    const bool use_extra_stages = desc.has_pixel_shader || desc.has_fixed_stages;
+    const bool emit_tc4 = desc.has_program_attrs || use_extra_stages || desc.has_tex_transforms;
+    const bool emit_water = !simple_water && !use_extra_stages && !desc.has_program_attrs;
+    const bool has_diffuse = !desc.has_program_attrs && layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT;
+    const bool four_coords = !desc.has_program_attrs && (layout.texcoord_count == 4u);
+    const bool two_coords = !desc.has_program_attrs && (layout.texcoord_count == 2u);
 
     std::string s;
-    s.reserve(simple_water ? 2560 : 6144);
+    s.reserve(use_extra_stages ? 6144 : (simple_water ? 2560 : 6144));
     s += "#version 450\n";
     s += kGlslUniformsFragmentHeader;
-    if (!simple_water) {
-        s += kGlslWaterFragmentHelpers;
+    if (use_extra_stages) {
+        s += "layout(set = 3, binding = 1, std140) uniform ExtraFragmentUniforms {\n"
+             "    vec4 ps_c0[8];\n"
+             "    vec4 ps_c1[8];\n"
+             "    vec4 ps_fc0;\n"
+             "    vec4 ps_fc1;\n"
+             "    vec4 tex_scale_01;\n"
+             "    vec4 tex_scale_23;\n"
+             "    vec4 tex_bound;\n"
+             "    vec4 bump_mat[4];\n"
+             "    vec4 bump_lum[4];\n"
+             "    vec4 ff_color[4];\n"
+             "    vec4 ff_alpha[4];\n"
+             "} ef;\n";
+        s += "layout(set = 2, binding = 0) uniform sampler2D guest_texture;\n";
+        s += "layout(set = 2, binding = 1) uniform sampler2D stage1_tex;\n";
+        s += "layout(set = 2, binding = 2) uniform sampler2D stage2_tex;\n";
+        s += "layout(set = 2, binding = 3) uniform sampler2D stage3_tex;\n";
+        if (desc.has_fixed_stages && !desc.has_pixel_shader) {
+            appendFixedStageHelperGlsl(s);
+        }
+    } else {
+        if (emit_water) {
+            s += kGlslWaterFragmentHelpers;
+        }
+        s += "layout(set = 2, binding = 0) uniform sampler2D guest_texture;\n";
+        s += "layout(set = 2, binding = 1) uniform sampler2D alpha_mask;\n";
     }
-    s += "layout(set = 2, binding = 0) uniform sampler2D guest_texture;\n";
-    s += "layout(set = 2, binding = 1) uniform sampler2D alpha_mask;\n";
     s += "layout(location = 0) in vec4 v_color;\n";
     s += "layout(location = 1) in vec2 v_texcoord;\n";
     s += "layout(location = 2) in vec2 v_reflection_coord;\n";
@@ -2575,21 +3072,79 @@ std::string buildGlslFragmentShader(const RecompD3dVertexLayout &layout, uint32_
     }
     s += "layout(location = 7) in vec3 v_lit_specular;\n";
     s += "layout(location = 8) in float v_fog;\n";
-    if (!simple_water) {
+    if (emit_water) {
         s += "layout(location = 9) in vec3 v_water_pos;\n";
         s += "layout(location = 10) in vec2 v_water_tilt;\n";
+    }
+    if (emit_tc4) {
+        s += "layout(location = 11) in vec4 v_tc0;\n";
+        s += "layout(location = 12) in vec4 v_tc1;\n";
+        s += "layout(location = 13) in vec4 v_tc2;\n";
+        s += "layout(location = 14) in vec4 v_tc3;\n";
     }
 
     s += "layout(location = 0) out vec4 out_color;\n";
     s += "void main() {\n";
+    if (use_extra_stages) {
+        s += "    vec4 shaded = v_color;\n";
+        if (desc.has_pixel_shader && desc.pixel_shader) {
+            std::string ps_body;
+            if (!recomp_d3d_pixel_program_glsl_source(*desc.pixel_shader, ps_body)) return {};
+            s += ps_body;
+        } else {
+            s += "    vec2 _uv0 = " + std::string(desc.is_point_list ? "gl_PointCoord" : "(v_tc0.xy / (abs(v_tc0.w) > 1e-6 ? v_tc0.w : 1.0))") + ";\n";
+            s += "    vec2 _uv1 = v_tc1.xy / (abs(v_tc1.w) > 1e-6 ? v_tc1.w : 1.0);\n";
+            s += "    vec2 _uv2 = v_tc2.xy / (abs(v_tc2.w) > 1e-6 ? v_tc2.w : 1.0);\n";
+            s += "    vec2 _uv3 = " + std::string(desc.is_point_list ? "gl_PointCoord" : "(v_tc3.xy / (abs(v_tc3.w) > 1e-6 ? v_tc3.w : 1.0))") + ";\n";
+            s += "    vec4 _t[4];\n";
+            s += "    _t[0] = ef.tex_bound.x > 0.5 ? texture(guest_texture, _uv0 * ef.tex_scale_01.xy) : vec4(1.0);\n";
+            s += "    _t[1] = ef.tex_bound.y > 0.5 ? texture(stage1_tex, _uv1 * ef.tex_scale_01.zw) : vec4(1.0);\n";
+            s += "    _t[2] = ef.tex_bound.z > 0.5 ? texture(stage2_tex, _uv2 * ef.tex_scale_23.xy) : vec4(1.0);\n";
+            s += "    _t[3] = ef.tex_bound.w > 0.5 ? texture(stage3_tex, _uv3 * ef.tex_scale_23.zw) : vec4(1.0);\n";
+            s += "    vec4 _diff = (ef.ff_color[0].w > 0.5) ? v_color : vec4(1.0);\n";
+            s += "    vec4 _cur = _diff;\n";
+            s += "    for (int _st = 0; _st < 4; ++_st) {\n";
+            s += "        int _cop = int(ef.ff_color[_st].x);\n";
+            s += "        if (_cop <= 1) break;\n";
+            s += "        vec4 _ca1 = ff_select_arg(int(ef.ff_color[_st].y), _cur, _diff, _t[_st], u.texture_factor, v_lit_specular);\n";
+            s += "        vec4 _ca2 = ff_select_arg(int(ef.ff_color[_st].z), _cur, _diff, _t[_st], u.texture_factor, v_lit_specular);\n";
+            s += "        int _aop = int(ef.ff_alpha[_st].x);\n";
+            s += "        vec4 _aa1 = ff_select_arg(int(ef.ff_alpha[_st].y), _cur, _diff, _t[_st], u.texture_factor, v_lit_specular);\n";
+            s += "        vec4 _aa2 = ff_select_arg(int(ef.ff_alpha[_st].z), _cur, _diff, _t[_st], u.texture_factor, v_lit_specular);\n";
+            s += "        vec3 _nrgb = ff_eval_rgb(_cop, _ca1, _ca2, _cur, _diff, _t[_st], u.texture_factor);\n";
+            s += "        float _na = ff_eval_alpha(_aop, _aa1, _aa2, _cur, _diff, _t[_st], u.texture_factor);\n";
+            s += "        _cur = vec4(_nrgb, _na);\n";
+            s += "    }\n";
+            s += "    shaded = _cur;\n";
+            s += "    if (u.directional_flags.w > 0.5) shaded.rgb += v_lit_specular;\n";
+            s += "    if (u.fog_params.x > 0.5) shaded.rgb = mix(u.fog_color.rgb, shaded.rgb, v_fog);\n";
+        }
+        s += "    if (u.draw_flags.y > 0.5) {\n";
+        s += "        float alpha = round(clamp(shaded.a, 0.0, 1.0) * 255.0);\n";
+        s += "        float ref = u.draw_flags.w;\n";
+        s += "        int func = int(u.draw_flags.z);\n";
+        s += "        bool alpha_pass = (func == 7) ||\n";
+        s += "            (func == 1 && alpha < ref) ||\n";
+        s += "            (func == 2 && alpha == ref) ||\n";
+        s += "            (func == 3 && alpha <= ref) ||\n";
+        s += "            (func == 4 && alpha > ref) ||\n";
+        s += "            (func == 5 && alpha != ref) ||\n";
+        s += "            (func == 6 && alpha >= ref);\n";
+        s += "        if (!alpha_pass) discard;\n";
+        s += "    }\n";
+        s += "    out_color = shaded;\n";
+        s += "}\n";
+        return s;
+    }
+
     s += "    vec2 tc = v_texcoord;\n";
     s += "    vec2 refl_tc = v_reflection_coord;\n";
     if (program_count) {
-        s += "    tc /= v_program_q.x;\n";
-        s += "    if (u.reflection_flags.z > 0.5) refl_tc /= v_program_q.y;\n";
+        s += "    tc /= (abs(v_program_q.x) > 1e-6 ? v_program_q.x : 1.0);\n";
+        s += "    if (u.reflection_flags.z > 0.5) refl_tc /= (abs(v_program_q.y) > 1e-6 ? v_program_q.y : 1.0);\n";
     }
     s += "    vec4 shaded = v_color;\n";
-    if (!simple_water) {
+    if (emit_water) {
         s += "    float water_fresnel = 0.0, water_crest = 0.0;\n";
         s += "    vec3 water_n = vec3(0.0, 1.0, 0.0), water_v = vec3(0.0, 1.0, 0.0), water_spec = vec3(0.0), water_scatter = vec3(0.0);\n";
         s += "    float water_footprint = length(fwidth(v_water_pos.xz));\n";
@@ -2681,7 +3236,7 @@ std::string buildGlslFragmentShader(const RecompD3dVertexLayout &layout, uint32_
     s += "            (func == 6 && alpha >= ref);\n";
     s += "        if (!alpha_pass) discard;\n";
     s += "    }\n";
-    if (!simple_water) {
+    if (emit_water) {
         s += "    if (u.water_sun.w > 0.5) {\n";
         s += "        bool sea = u.water_sun.w > 1.5, film = u.water_sun.w > 2.5 && u.water_sun.w < 3.5;\n";
         s += "        float cover = film ? clamp(v_color.a * 3.0, 0.0, 1.0) : u.water_sun.w > 3.5 ?\n";
@@ -2826,8 +3381,15 @@ static std::mutex s_compiler_mutex;
 static std::vector<uint32_t> compileGlslToSpirv(const std::string &source, SDL_GPUShaderStage stage) {
     std::vector<uint32_t> spv;
     const uint32_t stage_id = (stage == SDL_GPU_SHADERSTAGE_VERTEX) ? 0u : 1u;
+#ifdef __ANDROID__
+    // On mobile Vulkan (Adreno/Mali), the GPU driver runs its own optimizing
+    // backend compiler; skipping CPU-side SPIRV-Opt cuts first-time shader
+    // compile stalls by ~8-10x (60-114 ms -> ~6-12 ms) with identical GPU perf.
+    const std::string cache_source = source + "\n// opt=zero\n";
+#else
     // Salt cache key with opt=perf so previously cached -O0 SPIR-V shaders upgrade cleanly.
     const std::string cache_source = source + "\n// opt=perf\n";
+#endif
     if (projecttenshin::vulkan::spirv_cache_load(cache_source, stage_id, spv)) {
         return spv;
     }
@@ -2848,8 +3410,13 @@ static std::vector<uint32_t> compileGlslToSpirv(const std::string &source, SDL_G
         if (s_shaderc_opt_init) {
             s_persistent_options = s_shaderc_opt_init();
             if (s_persistent_options && s_shaderc_opt_set_level) {
+#ifdef __ANDROID__
+                // shaderc_optimization_level_zero = 0 (fast runtime compile; driver optimizes)
+                s_shaderc_opt_set_level(s_persistent_options, 0);
+#else
                 // shaderc_optimization_level_performance = 2
                 s_shaderc_opt_set_level(s_persistent_options, 2);
+#endif
             }
         }
     }
@@ -2901,12 +3468,23 @@ struct ShaderBuildLog {
 };
 
 ShaderPair getOrCreateShaderPair(RecompD3dPresenter *presenter, const RecompD3dVertexLayout &layout,
-                                 uint32_t fvf, uint32_t program_count, const uint32_t (*program_tokens)[4])
+                                 const ShaderDesc &desc)
 {
-    uint64_t shader_key = fvf ^ (static_cast<uint64_t>(program_count) << 32);
-    if (program_count && program_tokens) {
-        shader_key ^= programHash(program_tokens, program_count);
+    uint64_t shader_key = desc.fvf ^ (static_cast<uint64_t>(desc.program_count) << 32);
+    if (desc.program_count && desc.program_tokens) {
+        shader_key ^= programHash(desc.program_tokens, desc.program_count);
     }
+    if (desc.has_program_attrs && desc.program_attrs) {
+        shader_key ^= recomp_d3d_program_attrs_hash(desc.program_attrs) * 0x9e3779b97f4a7c15ull;
+    }
+    if (desc.has_pixel_shader && desc.pixel_shader) {
+        shader_key ^= recomp_d3d_pixel_shader_hash(*desc.pixel_shader) * 0xbf58476d1ce4e5b9ull;
+    }
+    shader_key ^= (static_cast<uint64_t>(desc.has_program_attrs) << 56) |
+                  (static_cast<uint64_t>(desc.has_pixel_shader) << 57) |
+                  (static_cast<uint64_t>(desc.has_fixed_stages) << 58) |
+                  (static_cast<uint64_t>(desc.has_tex_transforms) << 59) |
+                  (static_cast<uint64_t>(desc.is_point_list) << 60);
     {
         std::lock_guard<std::mutex> lock(presenter->shader_mutex);
         auto it = presenter->shader_cache.find(shader_key);
@@ -2914,18 +3492,26 @@ ShaderPair getOrCreateShaderPair(RecompD3dPresenter *presenter, const RecompD3dV
             return it->second;
         }
     }
-    const ShaderBuildLog log{fvf, shader_key};
-    // The D3D11 presenter accepts vertex programs only with this FVF.
-    if (program_count && fvf != 0x112u) return rememberShaderPair(presenter, shader_key, {});
+    const ShaderBuildLog log{desc.fvf, shader_key};
+    // Legacy DOA3 vertex programs (without program_attrs) accept only FVF 0x112.
+    if (desc.program_count && !desc.has_program_attrs && desc.fvf != 0x112u) {
+        return rememberShaderPair(presenter, shader_key, {});
+    }
+
+    const bool use_extra_stages = desc.has_pixel_shader || desc.has_fixed_stages;
+    const Uint32 vs_ubos = (desc.program_count || desc.has_tex_transforms) ? 2u : 1u;
+    const Uint32 fs_ubos = use_extra_stages ? 2u : 1u;
+    const Uint32 fs_samplers = use_extra_stages ? 4u : (presenter->simple_water ? 2u : 4u);
 
     if (presenter->use_spirv) {
-        const std::string vs_source = buildGlslVertexShader(layout, fvf, program_count, program_tokens, presenter->simple_water);
+        const std::string vs_source = buildGlslVertexShader(layout, desc, presenter->simple_water);
         if (vs_source.empty()) return rememberShaderPair(presenter, shader_key, {});
+        const std::string fs_source = buildGlslFragmentShader(layout, desc, presenter->simple_water);
+        if (fs_source.empty()) return rememberShaderPair(presenter, shader_key, {});
         const std::vector<uint32_t> vs_spv = compileGlslToSpirv(vs_source, SDL_GPU_SHADERSTAGE_VERTEX);
-        const std::vector<uint32_t> fs_spv = compileGlslToSpirv(
-            buildGlslFragmentShader(layout, fvf, program_count, presenter->simple_water), SDL_GPU_SHADERSTAGE_FRAGMENT);
+        const std::vector<uint32_t> fs_spv = compileGlslToSpirv(fs_source, SDL_GPU_SHADERSTAGE_FRAGMENT);
         if (vs_spv.empty() || fs_spv.empty()) {
-            std::fprintf(stderr, "[presenter] failed to compile GLSL->SPIR-V shader fvf=0x%08X\n", fvf);
+            std::fprintf(stderr, "[presenter] failed to compile GLSL->SPIR-V shader fvf=0x%08X\n", desc.fvf);
             return rememberShaderPair(presenter, shader_key, {});
         }
         const uint32_t *vs_code = vs_spv.data();
@@ -2939,7 +3525,7 @@ ShaderPair getOrCreateShaderPair(RecompD3dPresenter *presenter, const RecompD3dV
         vs_info.entrypoint = "main";
         vs_info.format = SDL_GPU_SHADERFORMAT_SPIRV;
         vs_info.stage = SDL_GPU_SHADERSTAGE_VERTEX;
-        vs_info.num_uniform_buffers = program_count ? 2 : 1;
+        vs_info.num_uniform_buffers = vs_ubos;
         SDL_GPUShader *vs = SDL_CreateGPUShader(presenter->device, &vs_info);
 
         SDL_GPUShaderCreateInfo fs_info{};
@@ -2948,12 +3534,12 @@ ShaderPair getOrCreateShaderPair(RecompD3dPresenter *presenter, const RecompD3dV
         fs_info.entrypoint = "main";
         fs_info.format = SDL_GPU_SHADERFORMAT_SPIRV;
         fs_info.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
-        fs_info.num_samplers = presenter->simple_water ? 2 : 4;  // guest texture, mask, (and water scene color/depth when enabled)
-        fs_info.num_uniform_buffers = 1;
+        fs_info.num_samplers = fs_samplers;
+        fs_info.num_uniform_buffers = fs_ubos;
         SDL_GPUShader *fs = SDL_CreateGPUShader(presenter->device, &fs_info);
 
         if (!vs || !fs) {
-            std::fprintf(stderr, "[presenter] failed to create SPIR-V shader fvf=0x%08X: %s\n", fvf, SDL_GetError());
+            std::fprintf(stderr, "[presenter] failed to create SPIR-V shader fvf=0x%08X: %s\n", desc.fvf, SDL_GetError());
             if (vs) SDL_ReleaseGPUShader(presenter->device, vs);
             if (fs) SDL_ReleaseGPUShader(presenter->device, fs);
             return rememberShaderPair(presenter, shader_key, {});
@@ -2962,7 +3548,7 @@ ShaderPair getOrCreateShaderPair(RecompD3dPresenter *presenter, const RecompD3dV
         return rememberShaderPair(presenter, shader_key, {vs, fs});
     }
 
-    std::string msl = buildMslShader(layout, fvf, program_count, program_tokens);
+    std::string msl = buildMslShader(layout, desc);
     if (msl.empty()) return rememberShaderPair(presenter, shader_key, {});
     SDL_GPUShaderCreateInfo vs_info{};
     vs_info.code_size = msl.size();
@@ -2970,7 +3556,7 @@ ShaderPair getOrCreateShaderPair(RecompD3dPresenter *presenter, const RecompD3dV
     vs_info.entrypoint = "vs_main";
     vs_info.format = SDL_GPU_SHADERFORMAT_MSL;
     vs_info.stage = SDL_GPU_SHADERSTAGE_VERTEX;
-    vs_info.num_uniform_buffers = program_count ? 2 : 1;
+    vs_info.num_uniform_buffers = vs_ubos;
     SDL_GPUShader *vs = SDL_CreateGPUShader(presenter->device, &vs_info);
 
     SDL_GPUShaderCreateInfo fs_info{};
@@ -2980,11 +3566,11 @@ ShaderPair getOrCreateShaderPair(RecompD3dPresenter *presenter, const RecompD3dV
     fs_info.format = SDL_GPU_SHADERFORMAT_MSL;
     fs_info.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
     fs_info.num_samplers = 4;
-    fs_info.num_uniform_buffers = 1;
+    fs_info.num_uniform_buffers = fs_ubos;
     SDL_GPUShader *fs = SDL_CreateGPUShader(presenter->device, &fs_info);
 
     if (!vs || !fs) {
-        std::fprintf(stderr, "[presenter] failed to compile MSL shader fvf=0x%08X: %s\n", fvf, SDL_GetError());
+        std::fprintf(stderr, "[presenter] failed to compile MSL shader fvf=0x%08X: %s\n", desc.fvf, SDL_GetError());
         if (vs) SDL_ReleaseGPUShader(presenter->device, vs);
         if (fs) SDL_ReleaseGPUShader(presenter->device, fs);
         return rememberShaderPair(presenter, shader_key, {});
@@ -2993,16 +3579,19 @@ ShaderPair getOrCreateShaderPair(RecompD3dPresenter *presenter, const RecompD3dV
     return rememberShaderPair(presenter, shader_key, {vs, fs});
 }
 
-constexpr uint32_t kPipelineCacheMagic = 0x50545031u; // "PTP1"
+constexpr uint32_t kPipelineCacheMagic = 0x50545033u; // "PTP3"
 
 std::string pipelineCachePath()
 {
     const char *dir = std::getenv("PROJECTTENSHIN_SHADER_CACHE");
     if (!dir || dir[0] == '\0') return {};
-    return std::string(dir) + "/pipelines_v1.bin";
+    return std::string(dir) + "/pipelines_v3.bin";
 }
 
-void appendPipelineCacheRecord(const PipelineKey &pkey, const uint32_t (*program_tokens)[4])
+void appendPipelineCacheRecord(const PipelineKey &pkey,
+                               const uint32_t (*program_tokens)[4],
+                               const RecompD3dProgramAttr *program_attrs,
+                               const RecompD3dPixelShader *pixel_shader)
 {
     const std::string path = pipelineCachePath();
     if (path.empty()) return;
@@ -3017,12 +3606,22 @@ void appendPipelineCacheRecord(const PipelineKey &pkey, const uint32_t (*program
         out.write(reinterpret_cast<const char *>(program_tokens),
                   static_cast<std::streamsize>(pkey.program_count) * 4 * sizeof(uint32_t));
     }
+    if (pkey.has_program_attrs && program_attrs != nullptr) {
+        out.write(reinterpret_cast<const char *>(program_attrs),
+                  static_cast<std::streamsize>(16u * sizeof(RecompD3dProgramAttr)));
+    }
+    if (pkey.pixel_shader_hash != 0u && pixel_shader != nullptr) {
+        out.write(reinterpret_cast<const char *>(pixel_shader),
+                  static_cast<std::streamsize>(sizeof(RecompD3dPixelShader)));
+    }
 }
 
 SDL_GPUGraphicsPipeline *createPipelineForKey(RecompD3dPresenter *presenter,
                                               const PipelineKey &pkey,
                                               const RecompD3dVertexLayout &layout,
                                               const uint32_t (*program_tokens)[4],
+                                              const RecompD3dProgramAttr *program_attrs,
+                                              const RecompD3dPixelShader *pixel_shader,
                                               bool record_on_disk)
 {
     {
@@ -3033,8 +3632,19 @@ SDL_GPUGraphicsPipeline *createPipelineForKey(RecompD3dPresenter *presenter,
         }
     }
 
-    ShaderPair shaders = getOrCreateShaderPair(presenter, layout, pkey.fvf, pkey.program_count,
-                                               pkey.program_count ? program_tokens : nullptr);
+    ShaderDesc sdesc{};
+    sdesc.fvf = pkey.fvf;
+    sdesc.program_count = pkey.program_count;
+    sdesc.program_tokens = pkey.program_count ? program_tokens : nullptr;
+    sdesc.has_program_attrs = pkey.has_program_attrs;
+    sdesc.program_attrs = pkey.has_program_attrs ? program_attrs : nullptr;
+    sdesc.has_pixel_shader = pkey.pixel_shader_hash != 0u && pixel_shader != nullptr && pixel_shader->enabled;
+    sdesc.pixel_shader = sdesc.has_pixel_shader ? pixel_shader : nullptr;
+    sdesc.has_fixed_stages = pkey.has_fixed_stages;
+    sdesc.has_tex_transforms = pkey.has_tex_transforms;
+    sdesc.is_point_list = (pkey.primitive == SDL_GPU_PRIMITIVETYPE_POINTLIST);
+
+    ShaderPair shaders = getOrCreateShaderPair(presenter, layout, sdesc);
     if (!shaders.vertex_shader || !shaders.fragment_shader) {
         std::lock_guard<std::mutex> lock(presenter->pipeline_mutex);
         presenter->pipelines.emplace(pkey, nullptr);
@@ -3094,47 +3704,73 @@ SDL_GPUGraphicsPipeline *createPipelineForKey(RecompD3dPresenter *presenter,
     vb_desc.pitch = pkey.vertex_stride;
     vb_desc.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
 
-    SDL_GPUVertexAttribute attributes[8]{};
+    SDL_GPUVertexAttribute attributes[16]{};
     Uint32 attr_count = 0;
 
-    attributes[attr_count].location = 0;
-    attributes[attr_count].buffer_slot = 0;
-    attributes[attr_count].format = layout.pretransformed ? SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4 : SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
-    attributes[attr_count].offset = layout.position_offset;
-    ++attr_count;
-
-    if (layout.blend_weight_count != 0u) {
-        attributes[attr_count].location = 1;
-        attributes[attr_count].buffer_slot = 0;
-        attributes[attr_count].format = (layout.blend_weight_count == 1u) ? SDL_GPU_VERTEXELEMENTFORMAT_FLOAT :
-            ((layout.blend_weight_count == 2u) ? SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2 : SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3);
-        attributes[attr_count].offset = 12u;
-        ++attr_count;
-    }
-
-    if (layout.normal_offset != RECOMP_D3D_FVF_ABSENT) {
-        attributes[attr_count].location = 2;
-        attributes[attr_count].buffer_slot = 0;
-        attributes[attr_count].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
-        attributes[attr_count].offset = layout.normal_offset;
-        ++attr_count;
-    }
-
-    if (layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT) {
-        attributes[attr_count].location = 3;
-        attributes[attr_count].buffer_slot = 0;
-        attributes[attr_count].format = SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM;
-        attributes[attr_count].offset = layout.diffuse_offset;
-        ++attr_count;
-    }
-
-    if (layout.texcoord_offset != RECOMP_D3D_FVF_ABSENT) {
-        const uint32_t tc_count = (layout.texcoord_count == 4u) ? 4u : ((layout.texcoord_count == 2u) ? 2u : 1u);
-        for (uint32_t i = 0u; i < tc_count; ++i) {
-            attributes[attr_count].location = 4u + i;
+    if (pkey.has_program_attrs && program_attrs) {
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            const uint8_t t = program_attrs[i].type;
+            if (t == 0u || t == 2u) continue;
+            const SDL_GPUVertexElementFormat fmt = programAttrElementFormat(t);
+            if (fmt == SDL_GPU_VERTEXELEMENTFORMAT_INVALID) {
+                std::lock_guard<std::mutex> lock(presenter->pipeline_mutex);
+                presenter->pipelines.emplace(pkey, nullptr);
+                return nullptr;
+            }
+            attributes[attr_count].location = i;
             attributes[attr_count].buffer_slot = 0;
-            attributes[attr_count].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
-            attributes[attr_count].offset = layout.texcoord_offset + i * 8u;
+            attributes[attr_count].format = fmt;
+            attributes[attr_count].offset = program_attrs[i].offset;
+            ++attr_count;
+        }
+    } else {
+        attributes[attr_count].location = 0;
+        attributes[attr_count].buffer_slot = 0;
+        attributes[attr_count].format = layout.pretransformed ? SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4 : SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
+        attributes[attr_count].offset = layout.position_offset;
+        ++attr_count;
+
+        if (layout.blend_weight_count != 0u) {
+            attributes[attr_count].location = 1;
+            attributes[attr_count].buffer_slot = 0;
+            attributes[attr_count].format = (layout.blend_weight_count == 1u) ? SDL_GPU_VERTEXELEMENTFORMAT_FLOAT :
+                ((layout.blend_weight_count == 2u) ? SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2 : SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3);
+            attributes[attr_count].offset = 12u;
+            ++attr_count;
+        }
+
+        if (layout.normal_offset != RECOMP_D3D_FVF_ABSENT) {
+            attributes[attr_count].location = 2;
+            attributes[attr_count].buffer_slot = 0;
+            attributes[attr_count].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
+            attributes[attr_count].offset = layout.normal_offset;
+            ++attr_count;
+        }
+
+        if (layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT) {
+            attributes[attr_count].location = 3;
+            attributes[attr_count].buffer_slot = 0;
+            attributes[attr_count].format = SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM;
+            attributes[attr_count].offset = layout.diffuse_offset;
+            ++attr_count;
+        }
+
+        if (layout.texcoord_offset != RECOMP_D3D_FVF_ABSENT) {
+            const uint32_t tc_count = std::min(layout.texcoord_count, 4u);
+            for (uint32_t i = 0u; i < tc_count; ++i) {
+                attributes[attr_count].location = 4u + i;
+                attributes[attr_count].buffer_slot = 0;
+                attributes[attr_count].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
+                attributes[attr_count].offset = layout.texcoord_offset + i * 8u;
+                ++attr_count;
+            }
+        }
+
+        if (layout.specular_offset != RECOMP_D3D_FVF_ABSENT) {
+            attributes[attr_count].location = 8u;
+            attributes[attr_count].buffer_slot = 0;
+            attributes[attr_count].format = SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM;
+            attributes[attr_count].offset = layout.specular_offset;
             ++attr_count;
         }
     }
@@ -3166,7 +3802,7 @@ SDL_GPUGraphicsPipeline *createPipelineForKey(RecompD3dPresenter *presenter,
         }
     }
     if (inserted_new && record_on_disk) {
-        appendPipelineCacheRecord(pkey, program_tokens);
+        appendPipelineCacheRecord(pkey, program_tokens, program_attrs, pixel_shader);
     }
     return result;
 }
@@ -3178,16 +3814,20 @@ void precompileBootShaders(RecompD3dPresenter *p)
         if (p->precompile_stop.load()) return;
         RecompD3dVertexLayout layout{};
         if (!recomp_d3d_fvf_layout(fvf, &layout)) continue;
-        getOrCreateShaderPair(p, layout, fvf, 0u, nullptr);
+        ShaderDesc sdesc{};
+        sdesc.fvf = fvf;
+        getOrCreateShaderPair(p, layout, sdesc);
     }
     // Pre-warm all previously recorded Vulkan graphics pipelines on the background thread
-    // so 3D fights hit zero synchronous vkCreateGraphicsPipelines stalls.
+    // so 3D stages hit zero synchronous vkCreateGraphicsPipelines stalls.
     const std::string path = pipelineCachePath();
     if (path.empty()) return;
     std::ifstream in(path, std::ios::binary);
     if (!in) return;
     uint32_t prewarmed = 0u;
     std::vector<uint32_t> token_buf;
+    RecompD3dProgramAttr attrs_buf[16]{};
+    RecompD3dPixelShader ps_buf{};
     while (!p->precompile_stop.load()) {
         uint32_t magic = 0u;
         PipelineKey pkey{};
@@ -3202,9 +3842,27 @@ void precompileBootShaders(RecompD3dPresenter *p)
                          static_cast<std::streamsize>(token_buf.size() * sizeof(uint32_t)))) break;
             tokens = reinterpret_cast<const uint32_t (*)[4]>(token_buf.data());
         }
+        const RecompD3dProgramAttr *attrs = nullptr;
+        if (pkey.has_program_attrs) {
+            if (!in.read(reinterpret_cast<char *>(attrs_buf), sizeof(attrs_buf))) break;
+            attrs = attrs_buf;
+        }
+        const RecompD3dPixelShader *ps = nullptr;
+        if (pkey.pixel_shader_hash != 0u) {
+            if (!in.read(reinterpret_cast<char *>(&ps_buf), sizeof(ps_buf))) break;
+            ps = &ps_buf;
+        }
         RecompD3dVertexLayout layout{};
-        if (!recomp_d3d_fvf_layout(pkey.fvf, &layout)) continue;
-        if (createPipelineForKey(p, pkey, layout, tokens, false) != nullptr) {
+        if (pkey.has_program_attrs) {
+            layout.stride = pkey.vertex_stride;
+            layout.normal_offset = RECOMP_D3D_FVF_ABSENT;
+            layout.diffuse_offset = RECOMP_D3D_FVF_ABSENT;
+            layout.specular_offset = RECOMP_D3D_FVF_ABSENT;
+            layout.texcoord_offset = RECOMP_D3D_FVF_ABSENT;
+        } else if (!recomp_d3d_fvf_layout(pkey.fvf, &layout)) {
+            continue;
+        }
+        if (createPipelineForKey(p, pkey, layout, tokens, attrs, ps, false) != nullptr) {
             ++prewarmed;
         }
     }
@@ -3325,15 +3983,27 @@ SDL_GPUGraphicsPipeline *getOrCreatePipeline(RecompD3dPresenter *presenter,
 {
     const SDL_GPUPrimitiveType primitive =
         draw.primitive_type == RECOMP_D3D_PT_TRIANGLESTRIP ? SDL_GPU_PRIMITIVETYPE_TRIANGLESTRIP
+        : draw.primitive_type == RECOMP_D3D_PT_POINTLIST ? SDL_GPU_PRIMITIVETYPE_POINTLIST
         : draw.primitive_type == 2u ? SDL_GPU_PRIMITIVETYPE_LINELIST
         : SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-    uint64_t prog_hash = draw.program_count ? programHash(draw.program, draw.program_count) : 0u;
+    uint64_t prog_hash = draw.program_count
+        ? (draw.program_hash_hint ? draw.program_hash_hint : programHash(draw.program, draw.program_count))
+        : 0u;
 
     PipelineKey pkey{};
     pkey.fvf = draw.fvf;
     pkey.vertex_stride = draw.vertex_stride;
     pkey.program_count = draw.program_count;
     pkey.program_hash = prog_hash;
+    pkey.has_program_attrs = draw.has_program_attrs;
+    pkey.program_attrs_hash = draw.has_program_attrs
+        ? (draw.program_attrs_hash_hint ? draw.program_attrs_hash_hint : recomp_d3d_program_attrs_hash(draw.program_attrs))
+        : 0u;
+    pkey.pixel_shader_hash = draw.pixel_shader.enabled
+        ? (draw.pixel_shader_hash_hint ? draw.pixel_shader_hash_hint : recomp_d3d_pixel_shader_hash(draw.pixel_shader))
+        : 0u;
+    pkey.has_fixed_stages = draw.has_fixed_stages && !draw.pixel_shader.enabled;
+    pkey.has_tex_transforms = draw.has_tex_transforms && !draw.program_count;
     pkey.primitive = primitive;
     pkey.cull_mode = draw.cull_mode;
     pkey.color_format = color_fmt;
@@ -3392,7 +4062,11 @@ SDL_GPUGraphicsPipeline *getOrCreatePipeline(RecompD3dPresenter *presenter,
     }
 
     SDL_GPUGraphicsPipeline *pipe = createPipelineForKey(
-        presenter, pkey, layout, draw.program_count ? draw.program : nullptr, true);
+        presenter, pkey, layout,
+        draw.program_count ? draw.program : nullptr,
+        draw.has_program_attrs ? draw.program_attrs : nullptr,
+        draw.pixel_shader.enabled ? &draw.pixel_shader : nullptr,
+        true);
     if (pipe) {
         l1.key = pkey;
         l1.pipe = pipe;
@@ -3523,11 +4197,19 @@ void flushSegmentNow(RecompD3dPresenter *presenter, DrawSegment &seg,
         uint32_t last_vs_size = 0;
         uint32_t last_fs_offset = UINT32_MAX;
         uint32_t last_program_offset = UINT32_MAX;
+        uint32_t last_vs_extra_size = 0;
+        uint32_t last_fs_extra_offset = UINT32_MAX;
+        uint32_t last_fs_extra_size = 0;
         uint32_t last_fs_size = 0;
         SDL_GPUTexture *last_t0 = nullptr;
         SDL_GPUSampler *last_s0 = nullptr;
         SDL_GPUTexture *last_t1 = nullptr;
         SDL_GPUSampler *last_s1 = nullptr;
+        SDL_GPUTexture *last_t2 = nullptr;
+        SDL_GPUSampler *last_s2 = nullptr;
+        SDL_GPUTexture *last_t3 = nullptr;
+        SDL_GPUSampler *last_s3 = nullptr;
+        int last_extra_stages = -1;
         int last_water = -1;
         // Wider than the values they track, so the first draw always sets them.
         uint64_t last_constant_color = UINT64_MAX;
@@ -3562,9 +4244,11 @@ void flushSegmentNow(RecompD3dPresenter *presenter, DrawSegment &seg,
                 last_vs_size = q.vs_uniform_size;
             }
 
-            if (q.program_offset != kNoProgramConstants && q.program_offset != last_program_offset) {
-                SDL_PushGPUVertexUniformData(cmdbuf, 1, &seg.uniform_data[q.program_offset], kProgramConstantFloats * sizeof(float));
+            if (q.program_offset != kNoProgramConstants &&
+                (q.program_offset != last_program_offset || q.vs_extra_size != last_vs_extra_size)) {
+                SDL_PushGPUVertexUniformData(cmdbuf, 1, &seg.uniform_data[q.program_offset], q.vs_extra_size * sizeof(float));
                 last_program_offset = q.program_offset;
+                last_vs_extra_size = q.vs_extra_size;
             }
 
             // Fragment shader never reads wvp[4] (floats 0..63); skip pushing fragment
@@ -3580,11 +4264,32 @@ void flushSegmentNow(RecompD3dPresenter *presenter, DrawSegment &seg,
                 last_fs_size = q.fs_uniform_size;
             }
 
+            if (q.fs_extra_offset != kNoProgramConstants &&
+                (q.fs_extra_offset != last_fs_extra_offset || q.fs_extra_size != last_fs_extra_size)) {
+                SDL_PushGPUFragmentUniformData(cmdbuf, 1, &seg.uniform_data[q.fs_extra_offset], q.fs_extra_size * sizeof(float));
+                last_fs_extra_offset = q.fs_extra_offset;
+                last_fs_extra_size = q.fs_extra_size;
+            }
+
             SDL_GPUTexture *t0 = q.texture ? q.texture : presenter->dummy_texture;
             SDL_GPUTexture *t1 = q.mask_texture ? q.mask_texture : presenter->dummy_texture;
+            SDL_GPUTexture *t2 = q.stage2_texture ? q.stage2_texture : presenter->dummy_texture;
+            SDL_GPUTexture *t3 = q.stage3_texture ? q.stage3_texture : presenter->dummy_texture;
+            SDL_GPUSampler *s2 = q.sampler2 ? q.sampler2 : presenter->filter_sampler;
+            SDL_GPUSampler *s3 = q.sampler3 ? q.sampler3 : presenter->filter_sampler;
             if (t0 != last_t0 || q.sampler0 != last_s0 || t1 != last_t1 || q.sampler1 != last_s1 ||
+                t2 != last_t2 || s2 != last_s2 || t3 != last_t3 || s3 != last_s3 ||
+                static_cast<int>(q.use_extra_stages) != last_extra_stages ||
                 static_cast<int>(q.water_scene) != last_water) {
-                if (presenter->simple_water) {
+                if (q.use_extra_stages) {
+                    SDL_GPUTextureSamplerBinding samplers[4] = {
+                        {t0, q.sampler0},
+                        {t1, q.sampler1},
+                        {t2, s2},
+                        {t3, s3},
+                    };
+                    SDL_BindGPUFragmentSamplers(rpass, 0, samplers, 4);
+                } else if (presenter->simple_water) {
                     SDL_GPUTextureSamplerBinding samplers[2] = {
                         {t0, q.sampler0},
                         {t1, q.sampler1},
@@ -3603,6 +4308,11 @@ void flushSegmentNow(RecompD3dPresenter *presenter, DrawSegment &seg,
                 last_s0 = q.sampler0;
                 last_t1 = t1;
                 last_s1 = q.sampler1;
+                last_t2 = t2;
+                last_s2 = s2;
+                last_t3 = t3;
+                last_s3 = s3;
+                last_extra_stages = q.use_extra_stages;
                 last_water = q.water_scene;
             }
 
@@ -3658,9 +4368,12 @@ void flushSegmentNow(RecompD3dPresenter *presenter, DrawSegment &seg,
             SDL_BindGPUIndexBuffer(water_pass, &ibinding, SDL_GPU_INDEXELEMENTSIZE_16BIT);
             SDL_PushGPUVertexUniformData(cmdbuf, 0, &seg.uniform_data[q.uniform_offset], q.vs_uniform_size * sizeof(float));
             if (q.program_offset != kNoProgramConstants) {
-                SDL_PushGPUVertexUniformData(cmdbuf, 1, &seg.uniform_data[q.program_offset], kProgramConstantFloats * sizeof(float));
+                SDL_PushGPUVertexUniformData(cmdbuf, 1, &seg.uniform_data[q.program_offset], q.vs_extra_size * sizeof(float));
             }
             SDL_PushGPUFragmentUniformData(cmdbuf, 0, &seg.uniform_data[q.uniform_offset], q.fs_uniform_size * sizeof(float));
+            if (q.fs_extra_offset != kNoProgramConstants) {
+                SDL_PushGPUFragmentUniformData(cmdbuf, 1, &seg.uniform_data[q.fs_extra_offset], q.fs_extra_size * sizeof(float));
+            }
             // Alpha-tested draws still need their textures; the scene slots must not bind water_depth.
             const SDL_GPUTextureSamplerBinding samplers[4] = {
                 {q.texture ? q.texture : presenter->dummy_texture, q.sampler0},
@@ -3848,7 +4561,7 @@ void executePresentNow(RecompD3dPresenter *presenter, const RecompOverlayText &o
 
 void renderThreadMain(RecompD3dPresenter *p)
 {
-    projecttenshin::host::pin_guest_thread_performance_cluster();
+    projecttenshin::host::pin_render_thread_perf_cluster();
     ::setpriority(PRIO_PROCESS, 0, -8);
     const int32_t tid = static_cast<int32_t>(gettid());
     p->render_tid.store(tid, std::memory_order_release);
@@ -4924,7 +5637,17 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         }
 
         RecompD3dVertexLayout layout{};
-        if (!recomp_d3d_fvf_layout(draw.fvf, &layout) ||
+        if (draw.has_program_attrs) {
+            layout.stride = draw.vertex_stride;
+            layout.normal_offset = RECOMP_D3D_FVF_ABSENT;
+            layout.diffuse_offset = RECOMP_D3D_FVF_ABSENT;
+            layout.specular_offset = RECOMP_D3D_FVF_ABSENT;
+            layout.texcoord_offset = RECOMP_D3D_FVF_ABSENT;
+            if (!draw.program_count ||
+                (draw.primitive_type == 2u && (draw.index_count < 2u || draw.index_count % 2u != 0u))) {
+                return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+            }
+        } else if (!recomp_d3d_fvf_layout(draw.fvf, &layout) ||
             layout.stride > draw.vertex_stride ||
             (!layout.pretransformed && !draw.has_transform && !draw.program_count) ||
             (draw.directional.enabled && !draw.program_count && draw.directional.count > 8u) ||
@@ -4994,32 +5717,48 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         }
 
         // Prepare textures
+        const bool use_extra_stages = draw.pixel_shader.enabled || draw.has_fixed_stages;
         SDL_GPUTexture *texture = draw.has_texture ? prepareTexture(presenter, draw) : nullptr;
         SDL_GPUTexture *mask_texture = nullptr;
+        SDL_GPUTexture *stage2_texture = nullptr;
+        SDL_GPUTexture *stage3_texture = nullptr;
 
         if (draw.has_alpha_mask) {
-            RecompD3dPresenterDrawCommand mask_cmd{};
-            mask_cmd.has_texture = true;
-            mask_cmd.texture = draw.alpha_mask;
-            mask_cmd.texture_bytes = draw.alpha_mask_bytes;
-            mask_cmd.texture_byte_count = draw.alpha_mask_byte_count;
-            mask_cmd.palette_bytes = draw.alpha_mask_palette;
-            mask_cmd.palette_byte_count = draw.alpha_mask_palette_byte_count;
-            mask_texture = prepareTexture(presenter, mask_cmd);
+            TextureView mask_view{};
+            mask_view.desc = &draw.alpha_mask;
+            mask_view.texture_bytes = draw.alpha_mask_bytes;
+            mask_view.texture_byte_count = draw.alpha_mask_byte_count;
+            mask_view.palette_bytes = draw.alpha_mask_palette;
+            mask_view.palette_byte_count = draw.alpha_mask_palette_byte_count;
+            mask_texture = prepareTextureView(presenter, mask_view);
         } else if (draw.has_reflection || draw.program_alpha_mask) {
-            RecompD3dPresenterDrawCommand refl_cmd{};
-            refl_cmd.has_texture = true;
-            refl_cmd.texture = draw.reflection_texture;
-            refl_cmd.texture_bytes = draw.reflection_bytes;
-            refl_cmd.texture_byte_count = draw.reflection_byte_count;
-            mask_texture = prepareTexture(presenter, refl_cmd);
+            TextureView refl_view{};
+            refl_view.desc = &draw.reflection_texture;
+            refl_view.texture_bytes = draw.reflection_bytes;
+            refl_view.texture_byte_count = draw.reflection_byte_count;
+            mask_texture = prepareTextureView(presenter, refl_view);
         } else if (draw.stage1_alpha) {
-            RecompD3dPresenterDrawCommand mask_cmd{};
-            mask_cmd.has_texture = true;
-            mask_cmd.texture = draw.alpha_mask;
-            mask_cmd.texture_bytes = draw.alpha_mask_bytes;
-            mask_cmd.texture_byte_count = draw.alpha_mask_byte_count;
-            mask_texture = prepareTexture(presenter, mask_cmd);
+            TextureView mask_view{};
+            mask_view.desc = &draw.alpha_mask;
+            mask_view.texture_bytes = draw.alpha_mask_bytes;
+            mask_view.texture_byte_count = draw.alpha_mask_byte_count;
+            mask_texture = prepareTextureView(presenter, mask_view);
+        } else if (use_extra_stages) {
+            const auto prep_stage = [&](uint32_t idx) -> SDL_GPUTexture * {
+                const auto &st = draw.extra_textures[idx];
+                if (!st.has_texture) return nullptr;
+                TextureView st_view{};
+                st_view.desc = &st.texture;
+                st_view.texture_bytes = st.texture_bytes;
+                st_view.texture_byte_count = st.texture_byte_count;
+                st_view.palette_bytes = st.palette_bytes;
+                st_view.palette_byte_count = st.palette_byte_count;
+                SDL_GPUTexture *tex = prepareTextureView(presenter, st_view);
+                return (tex == target_color) ? nullptr : tex;
+            };
+            mask_texture = prep_stage(0u);
+            stage2_texture = prep_stage(1u);
+            stage3_texture = prep_stage(2u);
         }
 
         // Append vertex data
@@ -5086,13 +5825,22 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         }
 
         SDL_GPUSampler *s0 = (draw.four_tap_filter || draw.has_alpha_mask ||
-                (draw.program_count && (!draw.address_u || !draw.address_v)))
+                (draw.program_count && !draw.has_program_attrs && (!draw.address_u || !draw.address_v)))
             ? presenter->filter_sampler
             : lookupDrawSampler(presenter, draw.address_u, draw.address_v);
         // Like D3D11, the reflection environment map uses the draw's own sampler. GLSL binds
         // one sampler per texture, so slot 1 carries it.
         SDL_GPUSampler *s1 = (draw.program_alpha_mask || draw.stage1_alpha) ? presenter->program_mask_sampler
-            : (draw.has_reflection && !draw.has_alpha_mask) ? s0 : presenter->filter_sampler;
+            : (draw.has_reflection && !draw.has_alpha_mask) ? s0
+            : (use_extra_stages && draw.extra_textures[0].has_texture)
+                ? lookupDrawSampler(presenter, draw.extra_textures[0].address_u, draw.extra_textures[0].address_v)
+            : presenter->filter_sampler;
+        SDL_GPUSampler *s2 = (use_extra_stages && draw.extra_textures[1].has_texture)
+            ? lookupDrawSampler(presenter, draw.extra_textures[1].address_u, draw.extra_textures[1].address_v)
+            : presenter->filter_sampler;
+        SDL_GPUSampler *s3 = (use_extra_stages && draw.extra_textures[2].has_texture)
+            ? lookupDrawSampler(presenter, draw.extra_textures[2].address_u, draw.extra_textures[2].address_v)
+            : presenter->filter_sampler;
 
         float constants[kTransformUniformFloats];
         const bool has_directional = draw.directional.enabled && !draw.program_count;
@@ -5191,7 +5939,7 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
             constants[143] = light.stage_mode ? 1.0f : 0.0f;
             std::memcpy(constants + 144, light.stage, sizeof(light.stage));
         }
-        if (draw.fog.mode != 0u && !draw.program_count) {
+        if (draw.fog.mode != 0u || draw.pixel_shader.enabled) {
             float *fog = constants + kHeaderUniformFloats - 12u;  // fog_params, fog_color
             fog[0] = static_cast<float>(draw.fog.mode);
             fog[1] = draw.fog.mode == 1u ? draw.fog.end : draw.fog.density;
@@ -5270,12 +6018,15 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
             std::memcpy(&udata[uniform_offset], constants, vs_uniform_size * sizeof(float));
         }
         uint32_t program_offset = kNoProgramConstants;
+        uint32_t vs_extra_size = 0u;
         if (draw.program_count) {
             const float *program_constants = &draw.program_constants[0][0];
+            vs_extra_size = kProgramConstantFloats;
             bool reused_prog = false;
             if (!presenter->segment.draws.empty()) {
                 const auto &prev = presenter->segment.draws.back();
                 if (prev.program_offset != kNoProgramConstants &&
+                    prev.vs_extra_size == kProgramConstantFloats &&
                     prev.program_offset + kProgramConstantFloats <= udata.size() &&
                     std::memcmp(program_constants, &udata[prev.program_offset],
                                 kProgramConstantFloats * sizeof(float)) == 0) {
@@ -5289,6 +6040,86 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
                 std::memcpy(&udata[program_offset], program_constants,
                             kProgramConstantFloats * sizeof(float));
             }
+        } else if (draw.has_tex_transforms) {
+            float tt_buf[kTexTransformFloats]{};
+            std::memcpy(tt_buf, draw.tex_transforms, 64u * sizeof(float));
+            for (uint32_t st = 0u; st < 4u; ++st) {
+                tt_buf[64u + st] = static_cast<float>(draw.tex_transform_flags[st]);
+                tt_buf[68u + st] = static_cast<float>(draw.texcoord_index[st]);
+            }
+            vs_extra_size = kTexTransformFloats;
+            program_offset = static_cast<uint32_t>(udata.size());
+            udata.resize(program_offset + kTexTransformFloats);
+            std::memcpy(&udata[program_offset], tt_buf, sizeof tt_buf);
+        }
+
+        uint32_t fs_extra_offset = kNoProgramConstants;
+        uint32_t fs_extra_size = 0u;
+        if (use_extra_stages) {
+            float ef_buf[kExtraFragmentFloats]{};
+            const auto unpack_argb = [](uint32_t c, float out[4]) {
+                out[0] = ((c >> 16u) & 0xffu) / 255.0f;
+                out[1] = ((c >> 8u) & 0xffu) / 255.0f;
+                out[2] = (c & 0xffu) / 255.0f;
+                out[3] = ((c >> 24u) & 0xffu) / 255.0f;
+            };
+            if (draw.pixel_shader.enabled) {
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    unpack_argb(draw.pixel_shader.constant0[i], &ef_buf[i * 4u]);
+                    unpack_argb(draw.pixel_shader.constant1[i], &ef_buf[32u + i * 4u]);
+                }
+                unpack_argb(draw.pixel_shader.final_constant0, &ef_buf[64u]);
+                unpack_argb(draw.pixel_shader.final_constant1, &ef_buf[68u]);
+                for (uint32_t st = 0u; st < 4u; ++st) {
+                    std::memcpy(&ef_buf[84u + st * 4u], draw.pixel_shader.bump_env_mat[st], 16u);
+                    ef_buf[100u + st * 4u + 0u] = draw.pixel_shader.bump_env_scale[st];
+                    ef_buf[100u + st * 4u + 1u] = draw.pixel_shader.bump_env_offset[st];
+                }
+            }
+            // tex_scale_01 (72..75), tex_scale_23 (76..79), tex_bound (80..83)
+            ef_buf[72] = (draw.texture.linear && draw.texture.width) ? (1.0f / draw.texture.width) : 1.0f;
+            ef_buf[73] = (draw.texture.linear && draw.texture.height) ? (1.0f / draw.texture.height) : 1.0f;
+            ef_buf[74] = (draw.extra_textures[0].texture.linear && draw.extra_textures[0].texture.width) ? (1.0f / draw.extra_textures[0].texture.width) : 1.0f;
+            ef_buf[75] = (draw.extra_textures[0].texture.linear && draw.extra_textures[0].texture.height) ? (1.0f / draw.extra_textures[0].texture.height) : 1.0f;
+            ef_buf[76] = (draw.extra_textures[1].texture.linear && draw.extra_textures[1].texture.width) ? (1.0f / draw.extra_textures[1].texture.width) : 1.0f;
+            ef_buf[77] = (draw.extra_textures[1].texture.linear && draw.extra_textures[1].texture.height) ? (1.0f / draw.extra_textures[1].texture.height) : 1.0f;
+            ef_buf[78] = (draw.extra_textures[2].texture.linear && draw.extra_textures[2].texture.width) ? (1.0f / draw.extra_textures[2].texture.width) : 1.0f;
+            ef_buf[79] = (draw.extra_textures[2].texture.linear && draw.extra_textures[2].texture.height) ? (1.0f / draw.extra_textures[2].texture.height) : 1.0f;
+            ef_buf[80] = (texture != nullptr) ? 1.0f : 0.0f;
+            ef_buf[81] = (mask_texture != nullptr) ? 1.0f : 0.0f;
+            ef_buf[82] = (stage2_texture != nullptr) ? 1.0f : 0.0f;
+            ef_buf[83] = (stage3_texture != nullptr) ? 1.0f : 0.0f;
+
+            const bool has_vcol = draw.program_count > 0u ||
+                                  layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT ||
+                                  draw.directional.enabled;
+            for (uint32_t st = 0u; st < 4u; ++st) {
+                ef_buf[116u + st * 4u + 0u] = static_cast<float>(draw.fixed_stages[st].color_op);
+                ef_buf[116u + st * 4u + 1u] = static_cast<float>(draw.fixed_stages[st].color_arg1);
+                ef_buf[116u + st * 4u + 2u] = static_cast<float>(draw.fixed_stages[st].color_arg2);
+                ef_buf[116u + st * 4u + 3u] = has_vcol ? 1.0f : 0.0f;
+                ef_buf[132u + st * 4u + 0u] = static_cast<float>(draw.fixed_stages[st].alpha_op);
+                ef_buf[132u + st * 4u + 1u] = static_cast<float>(draw.fixed_stages[st].alpha_arg1);
+                ef_buf[132u + st * 4u + 2u] = static_cast<float>(draw.fixed_stages[st].alpha_arg2);
+                ef_buf[132u + st * 4u + 3u] = 0.0f;
+            }
+            fs_extra_size = kExtraFragmentFloats;
+            bool reused_fs = false;
+            if (!presenter->segment.draws.empty()) {
+                const auto &prev = presenter->segment.draws.back();
+                if (prev.fs_extra_offset != kNoProgramConstants &&
+                    prev.fs_extra_size == kExtraFragmentFloats &&
+                    prev.fs_extra_offset + kExtraFragmentFloats <= udata.size() &&
+                    std::memcmp(ef_buf, &udata[prev.fs_extra_offset], sizeof ef_buf) == 0) {
+                    fs_extra_offset = prev.fs_extra_offset;
+                    reused_fs = true;
+                }
+            }
+            if (!reused_fs) {
+                fs_extra_offset = static_cast<uint32_t>(udata.size());
+                udata.resize(fs_extra_offset + kExtraFragmentFloats);
+                std::memcpy(&udata[fs_extra_offset], ef_buf, sizeof ef_buf);
+            }
         }
 
         QueuedDraw q{};
@@ -5301,8 +6132,13 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         q.base_vertex = -static_cast<int32_t>(draw.first_vertex);
         q.texture = texture;
         q.mask_texture = mask_texture;
+        q.stage2_texture = stage2_texture;
+        q.stage3_texture = stage3_texture;
         q.sampler0 = s0;
         q.sampler1 = s1;
+        q.sampler2 = s2;
+        q.sampler3 = s3;
+        q.use_extra_stages = use_extra_stages;
         q.constant_color = draw.blend.constant_color;
         {
             /* shortcut: mixing constant color and constant alpha in one draw is
@@ -5333,7 +6169,10 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         q.uniform_offset = uniform_offset;
         q.vs_uniform_size = vs_uniform_size;
         q.program_offset = program_offset;
+        q.vs_extra_size = vs_extra_size;
         q.fs_uniform_size = fs_uniform_size;
+        q.fs_extra_offset = fs_extra_offset;
+        q.fs_extra_size = fs_extra_size;
         q.water_scene = water_traced;
         q.water_depth_pipeline = water_depth_pipeline;
         if (water_depth_pipeline) presenter->segment.water_depth_pending = true;

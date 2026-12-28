@@ -74,6 +74,7 @@ static const struct {
     {178u, "MmPersistContiguousMemory"},
     {179u, "MmQueryAddressProtect"},
     {180u, "MmQueryAllocationSize"},
+    {181u, "MmQueryStatistics"},
     {182u, "MmSetAddressProtect"},
     {184u, "NtAllocateVirtualMemory"},
     {186u, "NtClearEvent"},

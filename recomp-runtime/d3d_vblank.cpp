@@ -5,6 +5,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#elif defined(__ANDROID__)
+#include <sys/prctl.h>
 #endif
 
 #include <chrono>
@@ -26,7 +28,11 @@ thread_local std::unique_ptr<void, decltype(&CloseHandle)>
 #endif
 // ponytail: the supported progressive NTSC mode; other video modes need their rate.
 constexpr auto interval = std::chrono::nanoseconds(1000000000 / 60);
+#ifdef __ANDROID__
+constexpr auto spin_window = std::chrono::microseconds(1000);
+#else
 constexpr auto spin_window = std::chrono::microseconds(500);
+#endif
 
 Clock::time_point guest_now()
 {
@@ -63,6 +69,13 @@ void sleepUntil(Clock::time_point deadline, Now now)
     }
     while (now() < deadline) YieldProcessor();
 #else
+#ifdef __ANDROID__
+    static thread_local bool slack_set = false;
+    if (!slack_set) {
+        slack_set = true;
+        prctl(PR_SET_TIMERSLACK, 1ul, 0ul, 0ul, 0ul);
+    }
+#endif
     const auto sleep_wait = deadline - spin_window - now();
     if (sleep_wait > Clock::duration::zero()) {
         std::this_thread::sleep_for(sleep_wait);
@@ -106,7 +119,15 @@ void recomp_d3d_wait_vblank(void)
     // Keep the deadline local across guest switches and nested waits.
     const auto now = guest_now();
     if (last_vblank <= now) {
-        last_vblank += interval * ((now - last_vblank) / interval + 1);
+        const auto elapsed = now - last_vblank;
+        if (elapsed >= interval) {
+            // Frame already took >= 1 full refresh (16.67 ms): advance the grid
+            // up to now and present immediately instead of stalling an extra
+            // 16.67 ms and dropping from 59 FPS straight to 30 FPS.
+            last_vblank += interval * (elapsed / interval);
+        } else {
+            last_vblank += interval;
+        }
     }
     const auto deadline = last_vblank;
     const auto deadline_ns = static_cast<uint64_t>(

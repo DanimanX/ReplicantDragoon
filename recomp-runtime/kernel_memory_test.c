@@ -238,6 +238,47 @@ int recomp_kernel_allocation_test(void)
     passed &= expect_u32("aligned inside free block", memory_call(166u, aligned_request, 5u), HEAP + 0x18000u);
     uint32_t head_request[] = {0x3000u, 0u, UINT32_MAX, 0x1000u, 4u};
     passed &= expect_u32("unaligned head kept free", memory_call(166u, head_request, 5u), HEAP + 0x15000u);
+
+    /* Ordinal 181 (MmQueryStatistics) reports physical page counts and rejects
+       invalid output buffers. */
+    passed &= expect_u32("MmQueryStatistics ordinal registered",
+        recomp_kernel_memory(181u) != NULL, 1u);
+    if (recomp_kernel_memory(181u) != NULL) {
+        const uint32_t stats_addr = TEST_MEMORY_BASE + 0x300u;
+        memset(recomp_memory_u32(stats_addr), 0, 0x24u);
+        *recomp_memory_u32(stats_addr) = 0x24u;
+        uint32_t stat_arg = stats_addr;
+        passed &= expect_u32("MmQueryStatistics status",
+            memory_call(181u, &stat_arg, 1u), 0u);
+        passed &= expect_u32("MmQueryStatistics total pages > 0",
+            *recomp_memory_u32(stats_addr + 4u) > 0u, 1u);
+        passed &= expect_u32("MmQueryStatistics available pages > 0",
+            *recomp_memory_u32(stats_addr + 8u) > 0u, 1u);
+        stat_arg = 0u;
+        passed &= expect_u32("MmQueryStatistics rejects null",
+            memory_call(181u, &stat_arg, 1u), 0xc000000du);
+    }
+
+    /* Unified physical free pool: pages released via NtFreeVirtualMemory
+       must be reusable by MmAllocateContiguousMemoryEx when the bump arena is full. */
+    recomp_kernel_memory_reset();
+    recomp_test_heap_reset(HEAP + 0x10000u, -1);
+    const uint32_t base_ptr_addr = TEST_MEMORY_BASE + 0x340u;
+    const uint32_t size_ptr_addr = TEST_MEMORY_BASE + 0x344u;
+    *recomp_memory_u32(base_ptr_addr) = 0u;
+    *recomp_memory_u32(size_ptr_addr) = 0x4000u;
+    uint32_t alloc_args[] = {base_ptr_addr, 0u, size_ptr_addr, 0x3000u, 4u};
+    passed &= expect_u32("NtAllocateVirtualMemory status",
+        memory_call(184u, alloc_args, 5u), 0u);
+    const uint32_t virt_base = *recomp_memory_u32(base_ptr_addr);
+    passed &= expect_u32("NtAllocateVirtualMemory base != 0", virt_base != 0u, 1u);
+    uint32_t free_args[] = {base_ptr_addr, size_ptr_addr, 0x8000u};
+    passed &= expect_u32("NtFreeVirtualMemory status",
+        memory_call(199u, free_args, 3u), 0u);
+    recomp_test_heap_reset(HEAP + 0x18000u, 0);
+    uint32_t unified_req[] = {0x4000u, 0u, UINT32_MAX, 0x1000u, 4u};
+    passed &= expect_u32("contiguous reuses freed virtual pages",
+        memory_call(166u, unified_req, 5u), virt_base);
     return passed;
 }
 

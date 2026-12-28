@@ -9,6 +9,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 
 enum {
     PAGE_READWRITE = 0x04u,
@@ -109,24 +112,30 @@ static Allocation *track_allocation(
     return NULL;
 }
 
+static bool overlaps_active_allocation(uint32_t base, uint32_t size);
+
 static Allocation *reuse_allocation(
     uint32_t capacity, uint32_t alignment, uint32_t lowest, uint32_t highest,
-    AllocationKind kind)
+    AllocationKind kind, bool allow_cross_pool)
 {
     Allocation *best = NULL;
     uint32_t best_head = 0u;
     for (size_t i = 0; i < MAX_ALLOCATIONS; ++i) {
         Allocation *candidate = &allocations[i];
+        bool same_pool = (candidate->kind == ALLOCATION_CONTIGUOUS) ==
+            (kind == ALLOCATION_CONTIGUOUS);
+        if (!same_pool && !allow_cross_pool) {
+            continue;
+        }
         uint64_t physical = candidate->base & 0x7fffffffu;
         /* Place the request at the first aligned address inside the block:
            coalesced free blocks need not start on the requested alignment. */
         uint64_t start = (physical > lowest ? physical : lowest) + alignment - 1u;
         start &= ~(uint64_t)(alignment - 1u);
         if (!candidate->active && candidate->capacity >= capacity &&
-            (candidate->kind == ALLOCATION_CONTIGUOUS) ==
-                (kind == ALLOCATION_CONTIGUOUS) &&
             start + capacity <= physical + candidate->capacity &&
             start + capacity <= (uint64_t)highest + 1u &&
+            (!allow_cross_pool || !overlaps_active_allocation((uint32_t)start, capacity)) &&
             (best == NULL || candidate->capacity < best->capacity)) {
             best = candidate;
             best_head = (uint32_t)(start - physical);
@@ -161,8 +170,18 @@ static Allocation *reuse_allocation(
             }
         }
     }
+    if (best != NULL) {
+        uint32_t phys = best->base & 0x7fffffffu;
+        if (kind == ALLOCATION_CONTIGUOUS) {
+            best->base = phys < 0x04000000u ? (0x80000000u | phys) : phys;
+        } else {
+            best->base = phys;
+        }
+    }
     return best;
 }
+
+static void coalesce_all_free_physically(void);
 
 static uint32_t allocate_range(
     uint32_t size,
@@ -182,7 +201,8 @@ static uint32_t allocate_range(
         return 0u;
     }
     uint32_t capacity = (uint32_t)rounded;
-    Allocation *allocation = reuse_allocation(capacity, alignment, lowest, highest, kind);
+    Allocation *allocation = reuse_allocation(
+        capacity, alignment, lowest, highest, kind, false);
     if (allocation == NULL) {
         /* Reserve bookkeeping before consuming the monotonic backing arena. */
         allocation = track_allocation(0u, 0u, protect, kind);
@@ -192,10 +212,23 @@ static uint32_t allocate_range(
             : xbox_HeapAlloc(capacity, alignment);
         if (base == 0u) {
             *allocation = (Allocation){0};
-            return 0u;
+            /* Physical RAM on Xbox is unified: when the bump arena is
+               exhausted, reclaim freed pages from the other pool, merging
+               adjacent free blocks across pools only if needed. */
+            allocation = reuse_allocation(
+                capacity, alignment, lowest, highest, kind, true);
+            if (allocation == NULL && (uint64_t)highest + 1u >= (uint64_t)lowest + capacity) {
+                coalesce_all_free_physically();
+                allocation = reuse_allocation(
+                    capacity, alignment, lowest, highest, kind, true);
+            }
+            if (allocation == NULL) {
+                return 0u;
+            }
+        } else {
+            allocation->base = base;
+            allocation->capacity = capacity;
         }
-        allocation->base = base;
-        allocation->capacity = capacity;
     }
     allocation->size = actual_size;
     allocation->protect = protect;
@@ -221,30 +254,76 @@ static uint32_t allocate_contiguous_guest(
     uint32_t base = allocate_range(size, alignment, protect, ALLOCATION_CONTIGUOUS,
         lowest_address, highest_address);
     if (base == 0u) {
+        XboxHeapState hs;
+        xbox_HeapStateSave(&hs);
+        uint32_t active_cnt = 0u, free_cnt = 0u, empty_cnt = 0u;
+        uint64_t active_contig = 0u, active_other = 0u, free_contig = 0u, free_other = 0u;
+        for (size_t i = 0; i < MAX_ALLOCATIONS; ++i) {
+            if (allocations[i].active) {
+                ++active_cnt;
+                if (allocations[i].kind == ALLOCATION_CONTIGUOUS) active_contig += allocations[i].capacity;
+                else active_other += allocations[i].capacity;
+            } else if (allocations[i].capacity != 0u) {
+                ++free_cnt;
+                if (allocations[i].kind == ALLOCATION_CONTIGUOUS) free_contig += allocations[i].capacity;
+                else free_other += allocations[i].capacity;
+            } else {
+                ++empty_cnt;
+            }
+        }
         fprintf(stderr, "recomp kernel: contiguous allocation failed size=0x%08x"
-            " range=0x%08x-0x%08x align=0x%x\n", (unsigned)size,
-            (unsigned)lowest_address, (unsigned)highest_address, (unsigned)alignment);
+            " range=0x%08x-0x%08x align=0x%x heap=0x%08x contig=0x%08x gap=0x%08x..0x%08x"
+            " slots(act=%u free=%u empty=%u) bytes(actC=%llu actO=%llu freeC=%llu freeO=%llu)\n",
+            (unsigned)size, (unsigned)lowest_address, (unsigned)highest_address, (unsigned)alignment,
+            hs.cursor, hs.contiguous_cursor, hs.image_gap_floor, hs.image_gap_cursor,
+            active_cnt, free_cnt, empty_cnt,
+            (unsigned long long)active_contig, (unsigned long long)active_other,
+            (unsigned long long)free_contig, (unsigned long long)free_other);
+#ifdef __ANDROID__
+        fflush(stderr);
+        __android_log_print(
+            ANDROID_LOG_ERROR, "ProjectTenshin",
+            "contiguous alloc failed size=0x%08x range=0x%08x-0x%08x heap=0x%08x contig=0x%08x act=%u free=%u empty=%u",
+            (unsigned)size, (unsigned)lowest_address, (unsigned)highest_address,
+            hs.cursor, hs.contiguous_cursor, active_cnt, free_cnt, empty_cnt);
+#endif
     }
     return base;
 }
 
-static void coalesce_free_allocation(Allocation *allocation)
+static void coalesce_free_allocation(Allocation *allocation, bool allow_cross_pool)
 {
     for (size_t i = 0; i < MAX_ALLOCATIONS; ++i) {
         Allocation *other = &allocations[i];
-        if (other == allocation || other->active || other->capacity == 0u ||
+        if (other == allocation || other->active || other->capacity == 0u) {
+            continue;
+        }
+        if (!allow_cross_pool &&
             (other->kind == ALLOCATION_CONTIGUOUS) !=
                 (allocation->kind == ALLOCATION_CONTIGUOUS)) {
             continue;
         }
-        if ((uint64_t)other->base + other->capacity == allocation->base) {
-            allocation->base = other->base;
-        } else if ((uint64_t)allocation->base + allocation->capacity != other->base) {
+        uint64_t other_phys = other->base & 0x7fffffffu;
+        uint64_t alloc_phys = allocation->base & 0x7fffffffu;
+        if (other_phys + other->capacity == alloc_phys) {
+            allocation->base = (uint32_t)other_phys;
+        } else if (alloc_phys + allocation->capacity != other_phys) {
             continue;
+        } else {
+            allocation->base = (uint32_t)alloc_phys;
         }
         allocation->capacity += other->capacity;
         *other = (Allocation){0};
         i = (size_t)-1; /* The larger range may now meet an earlier free block. */
+    }
+}
+
+static void coalesce_all_free_physically(void)
+{
+    for (size_t i = 0; i < MAX_ALLOCATIONS; ++i) {
+        if (!allocations[i].active && allocations[i].capacity != 0u) {
+            coalesce_free_allocation(&allocations[i], true);
+        }
     }
 }
 
@@ -266,7 +345,7 @@ static void free_guest(uint32_t base)
 #endif
         allocation->active = 0;
         if (allocation->capacity != 0u) {
-            coalesce_free_allocation(allocation);
+            coalesce_free_allocation(allocation, false);
         } else {
             /* Fixed-address virtual mappings do not own backing arena memory. */
             *allocation = (Allocation){0};
@@ -431,6 +510,53 @@ static void bridge_mm_query_allocation_size(void)
     kernel_return(1u, allocation == NULL ? 0u : allocation->size);
 }
 
+static void bridge_mm_query_statistics(void)
+{
+    uint32_t stats_ptr = kernel_arg(1u);
+    if (stats_ptr == 0u || !guest_range_is_mapped(stats_ptr, 0x24u)) {
+        kernel_return(1u, STATUS_INVALID_PARAMETER);
+        return;
+    }
+    uint32_t length = *recomp_memory_u32(stats_ptr);
+    if (length != 0x24u) {
+        kernel_return(1u, STATUS_INVALID_PARAMETER);
+        return;
+    }
+    XboxHeapState hs;
+    xbox_HeapStateSave(&hs);
+    uint64_t avail_bytes = 0u;
+    if (hs.contiguous_cursor > hs.cursor) {
+        avail_bytes += hs.contiguous_cursor - hs.cursor;
+    }
+    if (hs.image_gap_cursor > hs.image_gap_floor) {
+        avail_bytes += hs.image_gap_cursor - hs.image_gap_floor;
+    }
+    uint64_t virtual_bytes = 0u, pool_bytes = 0u, stack_bytes = 0u;
+    for (size_t i = 0; i < MAX_ALLOCATIONS; ++i) {
+        if (!allocations[i].active) {
+            avail_bytes += allocations[i].capacity;
+        } else if (allocations[i].kind == ALLOCATION_VIRTUAL) {
+            virtual_bytes += allocations[i].size;
+        } else if (allocations[i].kind == ALLOCATION_POOL) {
+            pool_bytes += allocations[i].size;
+        } else if (allocations[i].kind == ALLOCATION_STACK) {
+            stack_bytes += allocations[i].size;
+        }
+    }
+    const uint32_t total_pages = 0x04000000u / 0x1000u;
+    uint32_t avail_pages = (uint32_t)(avail_bytes / 0x1000u);
+    if (avail_pages > total_pages) avail_pages = total_pages;
+    *recomp_memory_u32(stats_ptr + 0x04u) = total_pages;
+    *recomp_memory_u32(stats_ptr + 0x08u) = avail_pages;
+    *recomp_memory_u32(stats_ptr + 0x0cu) = (uint32_t)virtual_bytes;
+    *recomp_memory_u32(stats_ptr + 0x10u) = (uint32_t)virtual_bytes;
+    *recomp_memory_u32(stats_ptr + 0x14u) = 0u;
+    *recomp_memory_u32(stats_ptr + 0x18u) = (uint32_t)((pool_bytes + 0xfffu) / 0x1000u);
+    *recomp_memory_u32(stats_ptr + 0x1cu) = (uint32_t)((stack_bytes + 0xfffu) / 0x1000u);
+    *recomp_memory_u32(stats_ptr + 0x20u) = (hs.image_gap_floor + 0xfffu) / 0x1000u;
+    kernel_return(1u, STATUS_SUCCESS);
+}
+
 static void bridge_mm_set_address_protect(void)
 {
     Allocation *allocation = find_containing_allocation(kernel_arg(1u));
@@ -443,11 +569,11 @@ static void bridge_mm_set_address_protect(void)
 
 static bool overlaps_active_allocation(uint32_t base, uint32_t size)
 {
-    uint64_t start = base;
+    uint64_t start = base & 0x7fffffffu;
     uint64_t end = start + size;
     for (size_t i = 0; i < MAX_ALLOCATIONS; ++i) {
         if (!allocations[i].active) continue;
-        uint64_t a_start = allocations[i].base;
+        uint64_t a_start = allocations[i].base & 0x7fffffffu;
         uint64_t a_end = a_start + (allocations[i].capacity != 0u
             ? allocations[i].capacity : allocations[i].size);
         if (start < a_end && a_start < end) {
@@ -659,6 +785,7 @@ RecompFunction recomp_kernel_memory(uint32_t ordinal)
     case 178u: return bridge_mm_persist_contiguous_memory;
     case 179u: return bridge_mm_query_address_protect;
     case 180u: return bridge_mm_query_allocation_size;
+    case 181u: return bridge_mm_query_statistics;
     case 182u: return bridge_mm_set_address_protect;
     case 184u: return bridge_nt_allocate_virtual_memory;
     case 199u: return bridge_nt_free_virtual_memory;

@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Build ProjectTenshin Android APK (arm64-v8a, SDL3 3.4.12 + Vulkan + DOA3 touch pad).
+# Build ReplicantDragoon Android APK (arm64-v8a, SDL3 3.4.12 + Vulkan + touch pad).
 #
 # ROM-free CI / release APK (default):
 #   platform/android/build_apk.sh
 #
-# Local BYOD AOT APK (embeds your legally obtained DOA3 disc's lifted C program):
-#   TENSHIN_DISC=/path/to/doa3.iso platform/android/build_apk.sh
+# Local BYOD AOT APK (embeds your legally obtained Panzer Dragoon Orta disc's lifted C program):
+#   TENSHIN_DISC=/path/to/pdo.iso platform/android/build_apk.sh
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-VERSION="${TENSHIN_VERSION:-1.3.8}"
+VERSION="${TENSHIN_VERSION:-1.1.1}"
 VERSION="${VERSION#v}"
 VCODE="$(echo "$VERSION" | awk -F. '{printf "%d", $1*10000 + $2*100 + $3}')"
-[ "$VCODE" -gt 0 ] || VCODE=10308
+[ "$VCODE" -gt 0 ] || VCODE=10101
 
 SDL3_VER="3.4.12"
 SDL3_SHA="f07b958a9ac5020fb7a44cadb957f658b2149c3c8abb4f63145fac9303249db7"
@@ -130,7 +130,7 @@ fi
 
 # Optional local BYOD AOT lifting when TENSHIN_DISC is supplied
 if [ -n "${TENSHIN_DISC:-}" ]; then
-  echo "[3/4] Lifting legal DOA3 disc ($TENSHIN_DISC) for Android arm64-v8a AOT APK..."
+  echo "[3/4] Lifting legal Panzer Dragoon Orta disc ($TENSHIN_DISC) for Android arm64-v8a AOT APK..."
   if [ ! -d "$ROOT/tools/xboxrecomp/tools" ]; then
     git -C "$ROOT" submodule update --init tools/xboxrecomp
   fi
@@ -200,7 +200,7 @@ cd "$HERE"
 
 APK_IN="$HERE/app/build/outputs/apk/release/app-release.apk"
 mkdir -p "$ROOT/dist"
-APK_OUT="$ROOT/dist/ProjectTenshin-${VERSION}-android-arm64.apk"
+APK_OUT="$ROOT/dist/ReplicantDragoon-${VERSION}-android-arm64.apk"
 cp "$APK_IN" "$APK_OUT"
 
 echo "[4/4] Built signed Android APK:"

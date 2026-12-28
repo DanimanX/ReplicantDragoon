@@ -246,6 +246,33 @@ inline bool pin_guest_thread_performance_cluster() {
     return ok;
 }
 
+// Pin the async Vulkan render thread to non-prime Gold/Perf cores when available
+// so Vulkan command recording never preempts the single-threaded guest off the Prime core.
+inline bool pin_render_thread_perf_cluster() {
+    const char *env = std::getenv("PROJECTTENSHIN_PIN_PERF");
+    if (env && std::strcmp(env, "0") == 0) {
+        return false;
+    }
+    const ClusterTopology topo = detect_topology();
+    if (!topo.heterogeneous) {
+        return false;
+    }
+    std::vector<int> non_prime_gold;
+    for (int id : topo.gold_cores) {
+        if (std::find(topo.prime_cores.begin(), topo.prime_cores.end(), id) == topo.prime_cores.end()) {
+            non_prime_gold.push_back(id);
+        }
+    }
+    const auto &target = !non_prime_gold.empty() ? non_prime_gold
+        : (!topo.gold_cores.empty() ? topo.gold_cores : topo.prime_cores);
+    if (target.empty()) return false;
+    const bool ok = set_current_thread_cpus(target);
+#if defined(__ANDROID__)
+    ::setpriority(PRIO_PROCESS, 0, -8);
+#endif
+    return ok;
+}
+
 inline void set_current_thread_name(const char *name) {
 #if defined(__linux__)
     if (name) ::pthread_setname_np(::pthread_self(), name);

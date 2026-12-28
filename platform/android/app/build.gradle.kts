@@ -2,8 +2,8 @@ plugins {
     id("com.android.application")
 }
 
-val tenshinVersionName = (project.findProperty("tenshinVersionName") as String?) ?: "1.3.6"
-val tenshinVersionCode = ((project.findProperty("tenshinVersionCode") as String?) ?: "10306").toInt()
+val tenshinVersionName = (project.findProperty("tenshinVersionName") as String?) ?: "1.1.1"
+val tenshinVersionCode = ((project.findProperty("tenshinVersionCode") as String?) ?: "10101").toInt()
 val tenshinSdl3Src = (project.findProperty("tenshinSdl3Src") as String?)
     ?: System.getenv("TENSHIN_SDL3_SRC")
     ?: file("../../build-android/SDL3-3.4.12").absolutePath
@@ -77,8 +77,8 @@ android {
                     args += "-DRECOMP_DOA3_EUR=$tenshinDoa3Eur"
                 }
                 arguments += args
-                cFlags += listOf("-O2", "-DNDEBUG")
-                cppFlags += listOf("-O2", "-DNDEBUG")
+                cFlags += listOf("-O3", "-DNDEBUG")
+                cppFlags += listOf("-O3", "-DNDEBUG")
                 targets += listOf("SDL3-shared", "recomp_android_vulkan", "tenshin_android")
             }
         }

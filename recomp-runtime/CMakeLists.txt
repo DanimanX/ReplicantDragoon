@@ -935,13 +935,15 @@ if(RECOMP_PROGRAM_DIR OR RECOMP_X86_JIT)
         target_link_libraries(recomp_program_objects PUBLIC recomp_imgui libminiupnpc-static)
     endif()
     if(ANDROID)
-        # Remove NDK stack-protector TLS canary checks and _FORTIFY_SOURCE=2
-        # memcpy wrappers from the 6,857 lifted guest C functions for maximum
-        # ARM64 single-thread execution throughput.
+        # Remove NDK stack-protector TLS canary checks, _FORTIFY_SOURCE=2
+        # memcpy wrappers, and ELF PLT/GOT interposition from the lifted guest
+        # C functions for maximum ARM64 single-thread execution throughput.
         target_compile_options(recomp_program_objects PRIVATE
             -fno-stack-protector
             -U_FORTIFY_SOURCE
-            -D_FORTIFY_SOURCE=0)
+            -D_FORTIFY_SOURCE=0
+            -fvisibility=hidden
+            -fno-semantic-interposition)
     endif()
     if(RECOMP_X86_JIT AND NOT RECOMP_PROGRAM_DIR)
         target_link_libraries(recomp_program_objects PUBLIC unicorn)
@@ -1029,7 +1031,7 @@ if(RECOMP_PROGRAM_DIR OR RECOMP_X86_JIT)
 
     # Settings launcher for launcher.sh. SteamOS has no compiler, so it is built
     # beside the runner rather than on first use like the macOS launcher.
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tools/launcher_sdl.cpp")
         add_executable(recomp_launcher ../tools/launcher_sdl.cpp)
         recomp_use_sdl3(recomp_launcher)
     endif()
@@ -1097,6 +1099,12 @@ if(ANDROID)
         target_link_libraries(tenshin_android PRIVATE log android)
     endif()
     set_target_properties(tenshin_android PROPERTIES OUTPUT_NAME "main")
+    target_compile_options(tenshin_android PRIVATE
+        -fvisibility=hidden
+        -fno-semantic-interposition)
+    target_link_options(tenshin_android PRIVATE
+        -Wl,-Bsymbolic
+        -Wl,--exclude-libs,ALL)
     target_include_directories(tenshin_android PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
         "${CMAKE_CURRENT_SOURCE_DIR}/../platform/linux"

@@ -353,6 +353,16 @@ void recomp_d3d_set_edge_antialias_adapter(void)
 void recomp_d3d_set_simple_render_state_adapter(void)
 {
     uint32_t entry_esp = recomp_runtime.registers.esp;
+#ifdef RECOMP_PDO_USA_BINDINGS
+    /* Clear D3DCREATE_PUREDEVICE (bit 0x10 at device+8) as soon as the device
+       exists so D3D8 4928 always shadows SetVertexShaderConstant, LoadVertexShader,
+       and SetPixelShader into device RAM before the first draw. */
+    uint32_t pdo_dev = *recomp_memory_u32(0x002bd708u);
+    if (pdo_dev != 0u) {
+        uint32_t *flags = recomp_memory_u32(pdo_dev + 8u);
+        if ((*flags & 0x10u) != 0u) *flags &= ~0x10u;
+    }
+#endif
     uint32_t encoded_method = recomp_runtime.registers.ecx;
     uint32_t value = recomp_runtime.registers.edx;
 

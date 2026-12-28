@@ -136,6 +136,59 @@ typedef enum RecompD3dCullMode {
     RECOMP_D3D_CULL_COUNTER_CLOCKWISE,
 } RecompD3dCullMode;
 
+/* One vertex stream attribute slot decoded from an Xbox D3D8 vertex shader
+   declaration (stream 0..15, byte offset, NV2A D3DVSDT type byte). */
+typedef struct RecompD3dProgramAttr {
+    uint8_t type;    /* 0 or 2 = unused; 0x12/0x22/0x32/0x42 float1..4; 0x40 D3DCOLOR; 0x44 UBYTE4 */
+    uint8_t stream;
+    uint16_t offset;
+} RecompD3dProgramAttr;
+
+/* Additional texture stage binding (stages 1..3) for multi-texture & pixel shaders. */
+typedef struct RecompD3dStageTexture {
+    bool has_texture;
+    RecompD3dTextureDesc texture;
+    uint32_t address_u;
+    uint32_t address_v;
+    const void *texture_bytes;
+    uint32_t texture_byte_count;
+    const void *palette_bytes;
+    uint32_t palette_byte_count;
+} RecompD3dStageTexture;
+
+/* Fixed-function texture stage state (COLOROP/ARG1/ARG2, ALPHAOP/ARG1/ARG2). */
+typedef struct RecompD3dFixedStage {
+    uint32_t color_op;
+    uint32_t color_arg1;
+    uint32_t color_arg2;
+    uint32_t alpha_op;
+    uint32_t alpha_arg1;
+    uint32_t alpha_arg2;
+} RecompD3dFixedStage;
+
+/* Xbox NV2A register-combiner pixel shader (D3DPIXELSHADERDEF + live constants). */
+typedef struct RecompD3dPixelShader {
+    bool enabled;
+    uint32_t alpha_inputs[8];
+    uint32_t rgb_inputs[8];
+    uint32_t alpha_outputs[8];
+    uint32_t rgb_outputs[8];
+    uint32_t final_abcd;
+    uint32_t final_efg;
+    uint32_t combiner_count;
+    uint32_t texture_modes;
+    uint32_t dot_mapping;
+    uint32_t input_texture;
+    uint32_t compare_mode;
+    uint32_t constant0[8];
+    uint32_t constant1[8];
+    uint32_t final_constant0;
+    uint32_t final_constant1;
+    float bump_env_mat[4][4];
+    float bump_env_scale[4];
+    float bump_env_offset[4];
+} RecompD3dPixelShader;
+
 /* One indexed draw. Buffer contents stay in guest memory: the adapter passes
    host pointers and byte counts it has already bounds-checked, so the
    presenter never decodes guest addresses itself. */
@@ -154,8 +207,24 @@ typedef struct RecompD3dPresenterDrawCommand {
     uint32_t program_count;
     uint32_t program[136][4];
     float program_constants[192][4];
+    bool has_program_attrs;
+    RecompD3dProgramAttr program_attrs[16];
     bool program_alpha_mask;
     float program_mask_lod_bias;
+    /* Optional precomputed FNV-1a hashes from the draw adapter (0 = compute in presenter). */
+    uint64_t program_hash_hint;
+    uint64_t program_attrs_hash_hint;
+    uint64_t pixel_shader_hash_hint;
+    /* Additional texture stages 1..3, per-stage UV transforms, fixed-function
+       multi-stage ops, and NV2A register-combiner pixel shader state. */
+    RecompD3dStageTexture extra_textures[3];
+    bool has_tex_transforms;
+    float tex_transforms[4][16];
+    uint32_t tex_transform_flags[4];
+    uint32_t texcoord_index[4];
+    bool has_fixed_stages;
+    RecompD3dFixedStage fixed_stages[4];
+    RecompD3dPixelShader pixel_shader;
     RecompD3dDirectionalLighting directional;
     RecompD3dFog fog;
     RecompD3dWater water;

@@ -21,6 +21,9 @@
 #else
 #include "win32_compat.h"
 #endif
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 
 static const uint32_t RECOMP_STATUS_SUCCESS = 0x00000000u;
 static const uint32_t RECOMP_STATUS_INVALID_HANDLE = 0xc0000008u;
@@ -1366,6 +1369,7 @@ static void bridge_nt_open_file(void)
         recomp_save_note_failure(save_owner);
     }
 
+#ifndef __ANDROID__
     fprintf(
         stderr,
         "recomp kernel: NtOpenFile path='%s' host='%s' policy='%s' handle=%u status=0x%08x\n",
@@ -1374,6 +1378,18 @@ static void bridge_nt_open_file(void)
         policy,
         (unsigned)guest_handle,
         (unsigned)status);
+#else
+    if (status != RECOMP_STATUS_SUCCESS &&
+        ((guest_path[0] == 'd' || guest_path[0] == 'D') ||
+         (status != 0xc000000fu && status != 0xc0000034u))) {
+        fprintf(stderr, "recomp kernel: NtOpenFile ERROR path='%s' host='%s' policy='%s' status=0x%08x\n",
+                guest_path, host_path, policy, (unsigned)status);
+        fflush(stderr);
+        __android_log_print(ANDROID_LOG_ERROR, "ProjectTenshin",
+                            "NtOpenFile ERROR path='%s' host='%s' policy=%s status=0x%08x",
+                            guest_path, host_path, policy, (unsigned)status);
+    }
+#endif
 
     if (file_handle_ptr != 0u) {
         *recomp_memory_u32(file_handle_ptr) = guest_handle;
@@ -1551,6 +1567,7 @@ static void bridge_nt_create_file(void)
         recomp_save_note_failure(save_owner);
     }
 
+#ifndef __ANDROID__
     fprintf(
         stderr,
         "recomp kernel: NtCreateFile path='%s' host='%s' policy='%s' handle=%u status=0x%08x\n",
@@ -1559,6 +1576,18 @@ static void bridge_nt_create_file(void)
         policy,
         (unsigned)guest_handle,
         (unsigned)status);
+#else
+    if (status != RECOMP_STATUS_SUCCESS &&
+        ((guest_path[0] == 'd' || guest_path[0] == 'D') ||
+         (status != 0xc000000fu && status != 0xc0000034u && status != 0xc0000035u))) {
+        fprintf(stderr, "recomp kernel: NtCreateFile ERROR path='%s' host='%s' policy='%s' status=0x%08x\n",
+                guest_path, host_path, policy, (unsigned)status);
+        fflush(stderr);
+        __android_log_print(ANDROID_LOG_ERROR, "ProjectTenshin",
+                            "NtCreateFile ERROR path='%s' host='%s' policy=%s status=0x%08x",
+                            guest_path, host_path, policy, (unsigned)status);
+    }
+#endif
 
     if (file_handle_ptr != 0u) {
         *recomp_memory_u32(file_handle_ptr) = guest_handle;
@@ -1699,6 +1728,7 @@ static void bridge_nt_query_information_file(void)
             status == RECOMP_STATUS_SUCCESS ? length : 0u;
     }
 
+#ifndef __ANDROID__
     fprintf(
         stderr,
         "recomp kernel: NtQueryInformationFile handle=%u class=%u len=%u"
@@ -1709,6 +1739,7 @@ static void bridge_nt_query_information_file(void)
         (unsigned long long)file_size,
         policy,
         (unsigned)status);
+#endif
 
     kernel_return(5u, status);
 }
@@ -1971,6 +2002,7 @@ static void bridge_nt_set_information_file(void)
             status == RECOMP_STATUS_SUCCESS ? length : 0u;
     }
 
+#ifndef __ANDROID__
     fprintf(
         stderr,
         "recomp kernel: NtSetInformationFile handle=%u class=%u len=%u"
@@ -1981,6 +2013,13 @@ static void bridge_nt_set_information_file(void)
         (unsigned long long)value,
         policy,
         (unsigned)status);
+#else
+    if (status != RECOMP_STATUS_SUCCESS) {
+        fprintf(stderr, "recomp kernel: NtSetInformationFile ERROR handle=%u class=%u policy='%s' status=0x%08x\n",
+                (unsigned)guest_handle, (unsigned)file_information_class, policy, (unsigned)status);
+        fflush(stderr);
+    }
+#endif
 
     kernel_return(5u, status);
 }
@@ -2092,6 +2131,7 @@ finish:
         *recomp_memory_u32(io_status_block) = status;
         *recomp_memory_u32(io_status_block + 4u) = bytes_written;
     }
+#ifndef __ANDROID__
     fprintf(
         stderr,
         "recomp kernel: NtQueryDirectoryFile handle=%u class=%u len=%u"
@@ -2103,6 +2143,7 @@ finish:
         cursor,
         policy,
         (unsigned)status);
+#endif
     kernel_return(10u, status);
 }
 
@@ -2222,6 +2263,22 @@ static void bridge_nt_write_file(void)
         (unsigned)bytes_written,
         policy,
         (unsigned)status);
+#else
+    if (status != RECOMP_STATUS_SUCCESS || bytes_written != length) {
+        fprintf(
+            stderr,
+            "recomp kernel: NtWriteFile ERROR handle=%u buffer=0x%08x len=%u"
+            " offset=%llu written=%u policy='%s' status=0x%08x\n",
+            (unsigned)guest_handle, (unsigned)buffer, (unsigned)length,
+            (unsigned long long)write_offset, (unsigned)bytes_written,
+            policy, (unsigned)status);
+        fflush(stderr);
+        __android_log_print(
+            ANDROID_LOG_ERROR, "ProjectTenshin",
+            "NtWriteFile ERROR handle=%u len=%u written=%u policy=%s status=0x%08x",
+            (unsigned)guest_handle, (unsigned)length, (unsigned)bytes_written,
+            policy, (unsigned)status);
+    }
 #endif
 
     if (interrupt_after_write) {
@@ -2342,6 +2399,22 @@ static void bridge_nt_read_file(void)
         (unsigned)bytes_read,
         policy,
         (unsigned)status);
+#else
+    if (status != RECOMP_STATUS_SUCCESS && status != RECOMP_STATUS_END_OF_FILE) {
+        fprintf(
+            stderr,
+            "recomp kernel: NtReadFile ERROR handle=%u buffer=0x%08x len=%u"
+            " offset=%llu read=%u policy='%s' status=0x%08x\n",
+            (unsigned)guest_handle, (unsigned)buffer, (unsigned)length,
+            (unsigned long long)read_offset, (unsigned)bytes_read,
+            policy, (unsigned)status);
+        fflush(stderr);
+        __android_log_print(
+            ANDROID_LOG_ERROR, "ProjectTenshin",
+            "NtReadFile ERROR handle=%u len=%u read=%u policy=%s status=0x%08x",
+            (unsigned)guest_handle, (unsigned)length, (unsigned)bytes_read,
+            policy, (unsigned)status);
+    }
 #endif
 
     if (kernel_arg(3u) != 0u && (status & 0xc0000000u) != 0xc0000000u) {

@@ -894,6 +894,52 @@ static inline RecompMmx MMX_PSLLW(RecompMmx a, uint64_t count)
     return r;
 }
 
+static inline RecompMmx MMX_PSRAW(RecompMmx a, uint64_t count)
+{
+    RecompMmx r;
+    unsigned shift = count > 15u ? 15u : (unsigned)count;
+
+    for (int i = 0; i < 4; ++i) r.w[i] = (int16_t)(a.w[i] >> shift);
+    return r;
+}
+
+static inline RecompMmx MMX_PSRAD(RecompMmx a, uint64_t count)
+{
+    RecompMmx r;
+    unsigned shift = count > 31u ? 31u : (unsigned)count;
+
+    for (int i = 0; i < 2; ++i) r.d[i] = a.d[i] >> shift;
+    return r;
+}
+
+static inline RecompMmx MMX_PACKUSWB(RecompMmx a, RecompMmx b)
+{
+    RecompMmx r;
+
+    for (int i = 0; i < 4; ++i) {
+        r.ub[i] = recomp_saturate_u8(a.w[i]);
+        r.ub[i + 4] = recomp_saturate_u8(b.w[i]);
+    }
+    return r;
+}
+
+static inline RecompMmx MMX_PACKSSDW(RecompMmx a, RecompMmx b)
+{
+    RecompMmx r;
+
+    r.w[0] = recomp_saturate_i16(a.d[0]);
+    r.w[1] = recomp_saturate_i16(a.d[1]);
+    r.w[2] = recomp_saturate_i16(b.d[0]);
+    r.w[3] = recomp_saturate_i16(b.d[1]);
+    return r;
+}
+#endif
+
+static inline uint32_t MMX_PEXTRW(RecompMmx a, uint32_t imm)
+{
+    return a.uw[imm & 3u];
+}
+
 static inline RecompXmm XMM_RSQRT(RecompXmm a, RecompXmm b)
 {
     RecompXmm r;
@@ -1038,52 +1084,6 @@ static inline RecompMmx MMX_PSRLQ(RecompMmx a, uint64_t count)
     RecompMmx r;
     r.q = (count >= 64u) ? 0ull : (a.q >> count);
     return r;
-}
-
-static inline RecompMmx MMX_PSRAW(RecompMmx a, uint64_t count)
-{
-    RecompMmx r;
-    unsigned shift = count > 15u ? 15u : (unsigned)count;
-
-    for (int i = 0; i < 4; ++i) r.w[i] = (int16_t)(a.w[i] >> shift);
-    return r;
-}
-
-static inline RecompMmx MMX_PSRAD(RecompMmx a, uint64_t count)
-{
-    RecompMmx r;
-    unsigned shift = count > 31u ? 31u : (unsigned)count;
-
-    for (int i = 0; i < 2; ++i) r.d[i] = a.d[i] >> shift;
-    return r;
-}
-
-static inline RecompMmx MMX_PACKUSWB(RecompMmx a, RecompMmx b)
-{
-    RecompMmx r;
-
-    for (int i = 0; i < 4; ++i) {
-        r.ub[i] = recomp_saturate_u8(a.w[i]);
-        r.ub[i + 4] = recomp_saturate_u8(b.w[i]);
-    }
-    return r;
-}
-
-static inline RecompMmx MMX_PACKSSDW(RecompMmx a, RecompMmx b)
-{
-    RecompMmx r;
-
-    r.w[0] = recomp_saturate_i16(a.d[0]);
-    r.w[1] = recomp_saturate_i16(a.d[1]);
-    r.w[2] = recomp_saturate_i16(b.d[0]);
-    r.w[3] = recomp_saturate_i16(b.d[1]);
-    return r;
-}
-#endif
-
-static inline uint32_t MMX_PEXTRW(RecompMmx a, uint32_t imm)
-{
-    return a.uw[imm & 3u];
 }
 
 #endif

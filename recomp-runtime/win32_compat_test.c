@@ -110,6 +110,30 @@ int main(void)
     CHECK(SetFileAttributesA("Dir/File.TXT", FILE_ATTRIBUTE_NORMAL));
     CHECK((GetFileAttributesA("Dir/File.TXT") & hidden_readonly) == 0);
 
+    /* Case-insensitive resolution beneath a traverse-only (0111) ancestor
+       directory (mirrors Android /data/data and /data/user/0 permissions). */
+    {
+        char gated[PATH_MAX], sub[PATH_MAX], sub_dir[PATH_MAX], sub_file[PATH_MAX];
+        snprintf(gated, sizeof gated, "%s/gated", root);
+        snprintf(sub, sizeof sub, "%s/sub", gated);
+        snprintf(sub_dir, sizeof sub_dir, "%s/Sprite", sub);
+        snprintf(sub_file, sizeof sub_file, "%s/Font.TXB", sub_dir);
+        CHECK(mkdir(gated, 0755) == 0);
+        CHECK(mkdir(sub, 0755) == 0);
+        CHECK(mkdir(sub_dir, 0755) == 0);
+        FILE *gf = fopen(sub_file, "w");
+        CHECK(gf != NULL);
+        fclose(gf);
+        CHECK(chmod(gated, 0111) == 0);
+        snprintf(path, sizeof path, "%s/sprite/font.txb", sub);
+        CHECK(GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES);
+        CHECK(chmod(gated, 0755) == 0);
+        unlink(sub_file);
+        rmdir(sub_dir);
+        rmdir(sub);
+        rmdir(gated);
+    }
+
     unlink("Dir/NewLeaf.bin");
     unlink("Dir/File.TXT");
     rmdir("Dir");

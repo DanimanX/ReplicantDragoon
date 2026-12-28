@@ -75,7 +75,9 @@ enum {
     DOA3_TEXTURE_STAGE = 0x002bd748u,
     DOA3_TEXTURE_SAMPLER = 0x002bd718u,
     DOA3_TEXTURE_TRANSFORM_FLAGS = 0x002bd76cu,
+    DOA3_BUMP_ENV_BASE = 0x002bd770u,
     DOA3_TEXCOORD_INDEX = 0x002bd788u,
+    DOA3_PIXEL_SHADER_SHADOW = 0x002bd918u,
     DOA3_FOG_ENABLE = 0x002bda88u,
     DOA3_FOG_COLOR = 0x002bdb40u,
     DOA3_LIGHTING = 0x002bdab0u,
@@ -194,6 +196,34 @@ static void record_fvf(uint32_t fvf)
     ++draw_fvf_used;
 }
 
+enum { DRAW_DECLINE_BUCKETS = 32u };
+static const char *draw_decline_reasons[DRAW_DECLINE_BUCKETS];
+static uint32_t draw_decline_counts[DRAW_DECLINE_BUCKETS];
+static uint32_t draw_decline_used;
+static uint32_t draw_pixel_shader_nonzero;
+static uint32_t draw_stage_bound[4];
+static uint32_t draw_declined_program_handles[16];
+static uint32_t draw_declined_program_counts[16];
+static uint32_t draw_declined_program_used;
+static uint32_t draw_declined_layout_fvfs[16];
+static uint32_t draw_declined_layout_counts[16];
+static uint32_t draw_declined_layout_used;
+
+static void record_decline_reason(const char *reason)
+{
+    for (uint32_t i = 0u; i < draw_decline_used; ++i) {
+        if (strcmp(draw_decline_reasons[i], reason) == 0) {
+            ++draw_decline_counts[i];
+            return;
+        }
+    }
+    if (draw_decline_used < DRAW_DECLINE_BUCKETS) {
+        draw_decline_reasons[draw_decline_used] = reason;
+        draw_decline_counts[draw_decline_used] = 1u;
+        ++draw_decline_used;
+    }
+}
+
 void recomp_d3d_draw_adapter_report_fvf(void)
 {
     for (uint32_t i = 0u; i < draw_fvf_used; ++i) {
@@ -211,6 +241,22 @@ void recomp_d3d_draw_adapter_report_fvf(void)
             "recomp d3d draw: fvf table overflow draws=%" PRIu32 "\n",
             draw_fvf_overflow);
     }
+    for (uint32_t i = 0u; i < draw_decline_used; ++i) {
+        fprintf(stderr, "recomp d3d draw: decline reason=%s count=%" PRIu32 "\n",
+            draw_decline_reasons[i], draw_decline_counts[i]);
+    }
+    for (uint32_t i = 0u; i < draw_declined_program_used; ++i) {
+        fprintf(stderr, "recomp d3d draw: declined program handle=0x%08" PRIx32 " count=%" PRIu32 "\n",
+            draw_declined_program_handles[i], draw_declined_program_counts[i]);
+    }
+    for (uint32_t i = 0u; i < draw_declined_layout_used; ++i) {
+        fprintf(stderr, "recomp d3d draw: declined layout fvf=0x%08" PRIx32 " count=%" PRIu32 "\n",
+            draw_declined_layout_fvfs[i], draw_declined_layout_counts[i]);
+    }
+    fprintf(stderr, "recomp d3d draw: pixel_shader_nonzero=%" PRIu32
+        " stage_bound=[%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 "]\n",
+        draw_pixel_shader_nonzero, draw_stage_bound[0], draw_stage_bound[1],
+        draw_stage_bound[2], draw_stage_bound[3]);
     fprintf(
         stderr,
         "recomp d3d draw: stage0 unbound draws=%" PRIu32 "\n",
@@ -501,6 +547,7 @@ static void report_decline(const char *reason)
     static uint32_t reported;
 
     ++draw_declined;
+    record_decline_reason(reason);
     /* One line per distinct reason bucket keeps a declining seam visible
        without flooding a 120 Hz frame loop. */
     if (reported < 8u) {
@@ -604,7 +651,8 @@ static bool swizzled_byte_count(
     return *out != 0u;
 }
 
-static bool attach_palette(uint32_t stage, RecompD3dPresenterDrawCommand *draw)
+static bool attach_palette_to(
+    uint32_t stage, const void **bytes_out, uint32_t *count_out)
 {
     const uint8_t *bytes = guest_span(D3D_DEVICE_GLOBAL, 4u);
     uint32_t device, palette, common, data;
@@ -630,10 +678,299 @@ static bool attach_palette(uint32_t stage, RecompD3dPresenterDrawCommand *draw)
         (common >> 30u) != 0u || data == 0u) return false;
     bytes = guest_span(data, 1024u);
     if (bytes == NULL) return false;
-    draw->palette_bytes = bytes;
-    draw->palette_byte_count = 1024u;
+    *bytes_out = bytes;
+    *count_out = 1024u;
     return true;
 }
+
+static bool attach_palette(uint32_t stage, RecompD3dPresenterDrawCommand *draw)
+{
+    return attach_palette_to(stage, &draw->palette_bytes, &draw->palette_byte_count);
+}
+
+static uint64_t fnv1a_program_tokens(const uint32_t (*tokens)[4], uint32_t count)
+{
+    /* Matches programHash() in d3d_presenter_sdl_gpu.cpp bit-for-bit. */
+    uint64_t h = 0xcbf29ce484222325ull ^ count;
+    const uint64_t *words = (const uint64_t *)(const void *)tokens;
+    const uint32_t word_count = count * 2u;
+    for (uint32_t i = 0u; i < word_count; ++i) {
+        h = (h ^ words[i]) * 0x100000001b3ull;
+    }
+    return h;
+}
+
+static uint64_t fnv1a_program_attrs(const RecompD3dProgramAttr attrs[16])
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        uint64_t v = ((uint64_t)attrs[i].type) |
+                     ((uint64_t)attrs[i].stream << 8u) |
+                     ((uint64_t)attrs[i].offset << 16u);
+        h = (h ^ v) * 0x100000001b3ull;
+    }
+    return h;
+}
+
+static uint64_t fnv1a_pixel_shader(const RecompD3dPixelShader *ps)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    if (!ps->enabled) return 0u;
+    const uint32_t stages = ps->combiner_count & 0xfu;
+    const uint32_t n = stages > 8u ? 8u : stages;
+    h = (h ^ ps->combiner_count) * 0x100000001b3ull;
+    h = (h ^ ps->texture_modes) * 0x100000001b3ull;
+    h = (h ^ ps->dot_mapping) * 0x100000001b3ull;
+    h = (h ^ ps->input_texture) * 0x100000001b3ull;
+    h = (h ^ ps->compare_mode) * 0x100000001b3ull;
+    h = (h ^ ps->final_abcd) * 0x100000001b3ull;
+    h = (h ^ ps->final_efg) * 0x100000001b3ull;
+    for (uint32_t i = 0u; i < n; ++i) {
+        h = (h ^ ps->alpha_inputs[i]) * 0x100000001b3ull;
+        h = (h ^ ps->rgb_inputs[i]) * 0x100000001b3ull;
+        h = (h ^ ps->alpha_outputs[i]) * 0x100000001b3ull;
+        h = (h ^ ps->rgb_outputs[i]) * 0x100000001b3ull;
+    }
+    return h ? h : 1u;
+}
+
+#ifdef RECOMP_PDO_USA_BINDINGS
+static void attach_extra_texture(uint32_t stage, RecompD3dStageTexture *out)
+{
+    const RecompD3dTextureDesc *desc = recomp_d3d_texture_adapter_stage(stage);
+    const uint8_t *bytes;
+    uint32_t byte_count;
+
+    if (desc == NULL || desc->data == 0u || desc->depth) {
+        out->has_texture = false;
+        return;
+    }
+    memset(out, 0, sizeof *out);
+    out->texture = *desc;
+    bytes = guest_span(DOA3_TEXTURE_SAMPLER + stage * 0x80u, 8u);
+    if (bytes != NULL) {
+        memcpy(&out->address_u, bytes, sizeof out->address_u);
+        memcpy(&out->address_v, bytes + 4u, sizeof out->address_v);
+    }
+    if (!swizzled_byte_count(desc, &byte_count)) {
+        /* Keep has_texture=true only for non-depth offscreen render targets. */
+        if (desc->width > 0u && desc->height > 0u && !desc->depth) {
+            out->has_texture = true;
+        }
+        return;
+    }
+    bytes = guest_span(desc->data, byte_count);
+    if (bytes == NULL) {
+        return;
+    }
+    if (desc->format_byte == RECOMP_D3D_TEXTURE_FORMAT_P8 &&
+        !attach_palette_to(stage, &out->palette_bytes, &out->palette_byte_count)) {
+        return;
+    }
+    out->has_texture = true;
+    out->texture_bytes = bytes;
+    out->texture_byte_count = byte_count;
+}
+
+static uint32_t pdo_attr_byte_size(uint8_t type)
+{
+    switch (type) {
+    case 0x12u: return 4u;  /* FLOAT1 */
+    case 0x22u: return 8u;  /* FLOAT2 */
+    case 0x32u: return 12u; /* FLOAT3 */
+    case 0x42u: return 16u; /* FLOAT4 */
+    case 0x40u: return 4u;  /* D3DCOLOR */
+    case 0x44u: return 4u;  /* UBYTE4 */
+    case 0x21u:
+    case 0x25u: return 4u;  /* SHORT2 / SHORT2N */
+    case 0x41u:
+    case 0x45u: return 8u;  /* SHORT4 / SHORT4N */
+    default: return 0u;
+    }
+}
+
+static uint32_t pdo_program_attrs_min_stride(const RecompD3dProgramAttr attrs[16])
+{
+    uint32_t min_stride = 0u;
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        if (attrs[i].type == 0u || attrs[i].type == 2u) continue;
+        uint32_t end = (uint32_t)attrs[i].offset + pdo_attr_byte_size(attrs[i].type);
+        if (end > min_stride) min_stride = end;
+    }
+    return min_stride;
+}
+
+static void attach_pdo_pixel_shader(uint32_t device, RecompD3dPresenterDrawCommand *draw)
+{
+    if (device == 0u) return;
+    uint32_t ps_handle = *recomp_memory_u32(device + DOA3_DEVICE_PIXEL_SHADER);
+    if (ps_handle == 0u) return;
+
+    /* Read D3DPIXELSHADERDEF directly from the pixel shader handle (+8) so it
+       works even before PUREDEVICE shadowing takes effect, then apply live
+       SetPixelShaderConstant registers (device + 0x4AC) via PSC0/PSC1/FC maps. */
+    const uint8_t *handle_hdr = guest_span(ps_handle, 12u);
+    uint32_t psdef_addr = 0u;
+    if (handle_hdr != NULL) memcpy(&psdef_addr, handle_hdr + 8u, 4u);
+    const uint8_t *psdef = psdef_addr != 0u ? guest_span(psdef_addr, 0xf0u) : NULL;
+    const uint8_t *shadow = guest_span(DOA3_PIXEL_SHADER_SHADOW, 0xe4u);
+    const uint8_t *src = psdef != NULL ? psdef : shadow;
+    if (src == NULL) return;
+
+    RecompD3dPixelShader *ps = &draw->pixel_shader;
+    memcpy(ps->alpha_inputs, src + 0x00u, 32u);
+    memcpy(&ps->final_abcd, src + 0x20u, 4u);
+    memcpy(&ps->final_efg, src + 0x24u, 4u);
+    memcpy(ps->constant0, src + 0x28u, 32u);
+    memcpy(ps->constant1, src + 0x48u, 32u);
+    memcpy(ps->alpha_outputs, src + 0x68u, 32u);
+    memcpy(ps->rgb_inputs, src + 0x88u, 32u);
+    memcpy(&ps->compare_mode, src + 0xa8u, 4u);
+    memcpy(&ps->final_constant0, src + 0xacu, 4u);
+    memcpy(&ps->final_constant1, src + 0xb0u, 4u);
+    memcpy(ps->rgb_outputs, src + 0xb4u, 32u);
+    memcpy(&ps->combiner_count, src + 0xd4u, 4u);
+    memcpy(&ps->texture_modes, src + 0xd8u, 4u);
+    memcpy(&ps->dot_mapping, src + 0xdcu, 4u);
+    memcpy(&ps->input_texture, src + 0xe0u, 4u);
+
+    if (psdef != NULL) {
+        const uint8_t *live_c = guest_span(device + 0x4acu, 32u);
+        if (live_c != NULL) {
+            uint32_t c_regs[8];
+            uint32_t c0_map = 0xffffffffu, c1_map = 0xffffffffu, fc_map = 0xffffffffu;
+            memcpy(c_regs, live_c, sizeof c_regs);
+            memcpy(&c0_map, psdef + 0xe4u, 4u);
+            memcpy(&c1_map, psdef + 0xe8u, 4u);
+            memcpy(&fc_map, psdef + 0xecu, 4u);
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                uint32_t r0 = (c0_map >> (i * 4u)) & 0xfu;
+                uint32_t r1 = (c1_map >> (i * 4u)) & 0xfu;
+                if (r0 < 8u) ps->constant0[i] = c_regs[r0];
+                if (r1 < 8u) ps->constant1[i] = c_regs[r1];
+            }
+            if ((fc_map & 0xfu) < 8u) ps->final_constant0 = c_regs[fc_map & 0xfu];
+            if (((fc_map >> 4u) & 0xfu) < 8u) ps->final_constant1 = c_regs[(fc_map >> 4u) & 0xfu];
+        }
+    }
+
+    for (uint32_t st = 0u; st < 4u; ++st) {
+        const uint8_t *bump = guest_span(DOA3_BUMP_ENV_BASE + st * 0x80u, 24u);
+        if (bump != NULL) {
+            float b[6];
+            memcpy(b, bump, sizeof b);
+            /* NV2A order: m00, m01, m11, m10, scale, offset.
+               Store as (m00, m10, m01, m11) so dot(ds_dt, xy) -> du, dot(ds_dt, zw) -> dv. */
+            ps->bump_env_mat[st][0] = isfinite(b[0]) ? b[0] : 0.0f;
+            ps->bump_env_mat[st][1] = isfinite(b[3]) ? b[3] : 0.0f;
+            ps->bump_env_mat[st][2] = isfinite(b[1]) ? b[1] : 0.0f;
+            ps->bump_env_mat[st][3] = isfinite(b[2]) ? b[2] : 0.0f;
+            ps->bump_env_scale[st] = isfinite(b[4]) ? b[4] : 1.0f;
+            ps->bump_env_offset[st] = isfinite(b[5]) ? b[5] : 0.0f;
+        }
+    }
+    ps->enabled = true;
+    /* Cache FNV-1a hash of the immutable shader combiner topology by (psdef_addr, combiner_count, final_abcd, final_efg). */
+    static struct {
+        uint32_t addr;
+        uint32_t comb;
+        uint32_t fabcd;
+        uint32_t fefg;
+        uint64_t hash;
+    } ps_hash_cache[32];
+    const uint32_t ps_idx = (psdef_addr >> 5u) & 31u;
+    if (psdef_addr != 0u &&
+        ps_hash_cache[ps_idx].addr == psdef_addr &&
+        ps_hash_cache[ps_idx].comb == ps->combiner_count &&
+        ps_hash_cache[ps_idx].fabcd == ps->final_abcd &&
+        ps_hash_cache[ps_idx].fefg == ps->final_efg &&
+        ps_hash_cache[ps_idx].hash != 0u) {
+        draw->pixel_shader_hash_hint = ps_hash_cache[ps_idx].hash;
+    } else {
+        uint64_t h = fnv1a_pixel_shader(ps);
+        draw->pixel_shader_hash_hint = h;
+        if (psdef_addr != 0u) {
+            ps_hash_cache[ps_idx].addr = psdef_addr;
+            ps_hash_cache[ps_idx].comb = ps->combiner_count;
+            ps_hash_cache[ps_idx].fabcd = ps->final_abcd;
+            ps_hash_cache[ps_idx].fefg = ps->final_efg;
+            ps_hash_cache[ps_idx].hash = h;
+        }
+    }
+}
+
+static void attach_pdo_fixed_stages_and_uv(
+    uint32_t device, bool pretransformed, RecompD3dPresenterDrawCommand *draw)
+{
+    if (!draw->program_count && !pretransformed) {
+        bool any_uv = false;
+        for (uint32_t st = 0u; st < 4u; ++st) {
+            const uint8_t *tf_b = guest_span(DOA3_TEXTURE_TRANSFORM_FLAGS + st * 0x80u, 4u);
+            const uint8_t *tci_b = guest_span(DOA3_TEXCOORD_INDEX + st * 0x80u, 4u);
+            uint32_t tf = 0u, tci = st;
+            if (tf_b) memcpy(&tf, tf_b, 4u);
+            if (tci_b) memcpy(&tci, tci_b, 4u);
+            draw->tex_transform_flags[st] = tf;
+            draw->texcoord_index[st] = tci;
+            float m[16] = {
+                1.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 1.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 1.0f, 0.0f,
+                0.0f, 0.0f, 0.0f, 1.0f,
+            };
+            if ((tf & 0xffu) != 0u) {
+                float raw[16];
+                if (read_transform(device, D3D_TRANSFORM_TEXTURE0 + st, raw)) {
+                    bool ok = true;
+                    for (uint32_t k = 0u; k < 16u; ++k) {
+                        if (!isfinite(raw[k])) { ok = false; break; }
+                    }
+                    if (ok) {
+                        memcpy(m, raw, sizeof m);
+                        any_uv = true;
+                    }
+                }
+            }
+            if ((tci & 0xffffu) != st || (tci & 0xffff0000u) != 0u) {
+                any_uv = true;
+            }
+            memcpy(draw->tex_transforms[st], m, sizeof m);
+        }
+        draw->has_tex_transforms = any_uv;
+    }
+
+    if (!draw->pixel_shader.enabled && !draw->use_texture_factor &&
+        !draw->has_reflection && !draw->reflection_texgen &&
+        !draw->four_tap_filter && !draw->has_alpha_mask) {
+        static const uint32_t kOff[6] = {0u, 8u, 12u, 16u, 24u, 28u};
+        bool needs_stages = false;
+        for (uint32_t st = 0u; st < 4u; ++st) {
+            const uint8_t *sb = guest_span(DOA3_TEXTURE_STAGE + st * 0x80u, 32u);
+            if (!sb) {
+                draw->fixed_stages[st].color_op = 1u;
+                draw->fixed_stages[st].alpha_op = 1u;
+                continue;
+            }
+            uint32_t vals[6];
+            for (uint32_t k = 0u; k < 6u; ++k) memcpy(&vals[k], sb + kOff[k], 4u);
+            draw->fixed_stages[st].color_op = vals[0];
+            draw->fixed_stages[st].color_arg1 = vals[1];
+            draw->fixed_stages[st].color_arg2 = vals[2];
+            draw->fixed_stages[st].alpha_op = vals[3];
+            draw->fixed_stages[st].alpha_arg1 = vals[4];
+            draw->fixed_stages[st].alpha_arg2 = vals[5];
+            if (st > 0u && vals[0] != 1u) needs_stages = true;
+            if (st == 0u && (vals[0] > 4u || vals[3] > 4u ||
+                             vals[1] == 3u || vals[2] == 3u ||
+                             vals[4] == 3u || vals[5] == 3u ||
+                             draw->program_count > 0u)) {
+                needs_stages = true;
+            }
+        }
+        draw->has_fixed_stages = needs_stages;
+    }
+}
+#endif
 
 static void attach_texture(uint32_t stage, RecompD3dPresenterDrawCommand *draw)
 {
@@ -1565,6 +1902,23 @@ static bool attach_vertex_program(uint32_t handle, uint32_t device,
     memcpy(words, declaration, sizeof words);
     if (!(words[1] & FLAGS) || !words[INSTRUCTIONS] || words[INSTRUCTIONS] > 136u ||
         !words[WORDS] || words[WORDS] > 680u) return false;
+#ifdef RECOMP_PDO_USA_BINDINGS
+    uint32_t active_attrs = 0u;
+    memset(draw->program_attrs, 0, sizeof draw->program_attrs);
+    for (uint32_t i = 0; i < 16u; ++i) {
+        const uint32_t *slot = words + SLOTS + i * 4u;
+        const uint32_t type = slot[2];
+        if (type == 0u || type == 2u) continue;
+        if (slot[0] != 0u || slot[1] > 0xffffu || pdo_attr_byte_size((uint8_t)type) == 0u) {
+            return false;
+        }
+        draw->program_attrs[i].type = (uint8_t)type;
+        draw->program_attrs[i].stream = (uint8_t)slot[0];
+        draw->program_attrs[i].offset = (uint16_t)slot[1];
+        ++active_attrs;
+    }
+    if (active_attrs == 0u) return false;
+#else
     /* This native input layout is defined by the actual declaration slots. */
     for (uint32_t i = 0; i < 16u; ++i) {
         const uint32_t *slot = words + SLOTS + i * 4u;
@@ -1572,13 +1926,52 @@ static bool attach_vertex_program(uint32_t handle, uint32_t device,
         if (slot[2] != type) return false;
         if (type != 2u && (slot[0] != 0u || slot[1] != (i == 0u ? 0u : i == 2u ? 12u : 24u))) return false;
     }
+#endif
     const uint8_t *packed = guest_span(handle - 1u + PACKED, words[WORDS] * 4u);
     const uint8_t *constants = guest_span(device + CONSTANTS, sizeof draw->program_constants);
     const uint8_t *state = guest_span(device, VIEWPORT + 32u);
     if (!packed || !constants || !state) return false;
     uint32_t count = words[INSTRUCTIONS];
-    if (!recomp_d3d_unpack_vertex_program((const uint32_t *)packed,
-            words[WORDS], count, draw->program)) return false;
+    /* 32-entry cache of unpacked NV2A vertex programs + precomputed hashes
+       so repeated draws with the same shader skip unpacking & hashing. */
+    static struct {
+        uint32_t handle;
+        uint32_t count;
+        uint32_t word_count;
+        uint32_t sig0;
+        uint32_t sig1;
+        uint64_t prog_hash;
+        uint32_t program[136][4];
+    } vp_cache[32];
+    const uint32_t *packed_u32 = (const uint32_t *)(const void *)packed;
+    const uint32_t sig0 = packed_u32[0];
+    const uint32_t sig1 = packed_u32[words[WORDS] - 1u];
+    const uint32_t vp_slot = (handle >> 4u) & 31u;
+    if (vp_cache[vp_slot].handle == handle &&
+        vp_cache[vp_slot].count == count &&
+        vp_cache[vp_slot].word_count == words[WORDS] &&
+        vp_cache[vp_slot].sig0 == sig0 &&
+        vp_cache[vp_slot].sig1 == sig1 &&
+        vp_cache[vp_slot].prog_hash != 0u) {
+        memcpy(draw->program, vp_cache[vp_slot].program, count * 16u);
+        draw->program_hash_hint = vp_cache[vp_slot].prog_hash;
+    } else {
+        if (!recomp_d3d_unpack_vertex_program(packed_u32,
+                words[WORDS], count, draw->program)) return false;
+        uint64_t ph = fnv1a_program_tokens(draw->program, count);
+        if (ph == 0u) ph = 1u;
+        draw->program_hash_hint = ph;
+        vp_cache[vp_slot].handle = handle;
+        vp_cache[vp_slot].count = count;
+        vp_cache[vp_slot].word_count = words[WORDS];
+        vp_cache[vp_slot].sig0 = sig0;
+        vp_cache[vp_slot].sig1 = sig1;
+        vp_cache[vp_slot].prog_hash = ph;
+        memcpy(vp_cache[vp_slot].program, draw->program, count * 16u);
+    }
+#ifdef RECOMP_PDO_USA_BINDINGS
+    draw->program_attrs_hash_hint = fnv1a_program_attrs(draw->program_attrs);
+#endif
     memcpy(draw->program_constants, constants, sizeof draw->program_constants);
     uint32_t viewport[4];
     float scale[2], offset[2], range[2], depth;
@@ -1605,9 +1998,6 @@ static bool attach_vertex_program(uint32_t handle, uint32_t device,
         offset[0] -= 0.5f; offset[1] -= 0.5f;
     }
 #endif
-    uint32_t pixel_shader;
-    memcpy(&pixel_shader, state + PIXEL_SHADER, 4u);
-    if (pixel_shader) return false;
     float *vs = draw->program_constants[58], *vo = draw->program_constants[59];
     vs[0] = viewport[2] * scale[0] * 0.5f;
     vs[1] = viewport[3] * scale[1] * -0.5f;
@@ -1618,6 +2008,14 @@ static bool attach_vertex_program(uint32_t handle, uint32_t device,
     vo[2] = range[0] * depth;
     vo[3] = 0.0f;
     for (uint32_t i = 0; i < 3u; ++i) if (!isfinite(vs[i]) || !isfinite(vo[i])) return false;
+#ifdef RECOMP_PDO_USA_BINDINGS
+    draw->has_program_attrs = true;
+    draw->program_count = count;
+    return true;
+#else
+    uint32_t pixel_shader;
+    memcpy(&pixel_shader, state + PIXEL_SHADER, 4u);
+    if (pixel_shader) return false;
     uint32_t args[6];
     const uint32_t select_texture[6] = {2u,2u,0u,2u,2u,0u};
     const uint32_t alpha_mask[6] = {2u,1u,0u,4u,1u,2u};
@@ -1664,6 +2062,7 @@ static bool attach_vertex_program(uint32_t handle, uint32_t device,
     }
     draw->program_count = count;
     return true;
+#endif
 }
 
 static void recomp_d3d_draw_indexed_vertices_adapter(void)
@@ -2517,7 +2916,7 @@ static void capture_doa3_draw(const RecompD3dPresenterDrawCommand *draw)
    shortcut: planar depth only (range fog at 0x1C04DC is ignored), no vertex
    fog from specular alpha, fixed-function draws only; the factor is computed
    per vertex and interpolated. Linear fog with end <= start is left off. */
-static void attach_doa3_fog(const RecompD3dVertexLayout *layout,
+static void attach_doa3_fog(uint32_t device, const RecompD3dVertexLayout *layout,
     RecompD3dPresenterDrawCommand *draw)
 {
     static int allowed = -1;
@@ -2525,8 +2924,19 @@ static void attach_doa3_fog(const RecompD3dVertexLayout *layout,
         const char *value = getenv("RECOMP_D3D_FOG");
         allowed = !(value && value[0] == '0');
     }
-    if (!allowed || draw->program_count || layout->pretransformed ||
-        !*recomp_memory_u32(DOA3_FOG_ENABLE)) return;
+    if (!allowed || layout->pretransformed) return;
+    const uint32_t color = *recomp_memory_u32(DOA3_FOG_COLOR);
+    RecompD3dFog fog = {0};
+    for (uint32_t c = 0u; c < 3u; ++c) fog.color[c] = ((color >> (16u - 8u * c)) & 255u) / 255.0f;
+    if (!*recomp_memory_u32(DOA3_FOG_ENABLE)) {
+#ifdef RECOMP_PDO_USA_BINDINGS
+        if (draw->pixel_shader.enabled) {
+            /* Keep fog color populated in case a pixel shader reads PS_REGISTER_FOG. */
+            draw->fog = fog;
+        }
+#endif
+        return;
+    }
     const uint32_t table = *recomp_memory_u32(DOA3_FOG_ENABLE + 4u);
     const uint32_t words[3] = {*recomp_memory_u32(DOA3_FOG_ENABLE + 8u),
         *recomp_memory_u32(DOA3_FOG_ENABLE + 0xcu), *recomp_memory_u32(DOA3_FOG_ENABLE + 0x10u)};
@@ -2534,19 +2944,38 @@ static void attach_doa3_fog(const RecompD3dVertexLayout *layout,
     memcpy(&start, &words[0], sizeof start);
     memcpy(&end, &words[1], sizeof end);
     memcpy(&density, &words[2], sizeof density);
-    RecompD3dFog fog = {0};
     if (table == 3u && isfinite(start) && isfinite(end) && end > start) {
         fog.mode = 1u;
     } else if ((table == 1u || table == 2u) && isfinite(density) && density >= 0.0f) {
         fog.mode = table + 1u;
+    } else if (draw->program_count) {
+#ifdef RECOMP_PDO_USA_BINDINGS
+        fog.mode = 4u;
+#else
+        return;
+#endif
     } else {
         return;
     }
-    const uint32_t color = *recomp_memory_u32(DOA3_FOG_COLOR);
+    /* Fixed-function fog shaders evaluate table fog against clip.w = P[2][3] * eye_z.
+       When a perspective projection has P[2][3] != 1 (e.g. PDO's FOV-scaled projection),
+       rescale start/end/density into clip.w space so fog matches eye-space Z. */
+    if (!draw->program_count && device != 0u) {
+        float projection[16];
+        if (read_transform(device, D3D_TRANSFORM_PROJECTION, projection) &&
+            isfinite(projection[11]) && isfinite(projection[15]) &&
+            fabsf(projection[15]) < 1e-6f) {
+            const float w_scale = fabsf(projection[11]);
+            if (w_scale > 1e-6f && fabsf(w_scale - 1.0f) > 1e-5f) {
+                start *= w_scale;
+                end *= w_scale;
+                density /= w_scale;
+            }
+        }
+    }
     fog.start = start;
     fog.end = end;
     fog.density = density;
-    for (uint32_t c = 0u; c < 3u; ++c) fog.color[c] = ((color >> (16u - 8u * c)) & 255u) / 255.0f;
     draw->fog = fog;
 }
 
@@ -2576,17 +3005,28 @@ static void attach_doa3_lighting(uint32_t device, const RecompD3dVertexLayout *l
     const bool later_diffuse = stage[0] == 2u && stage[2] == 2u &&
         stage[32] == DOA3(13u, 14u, 14u) && stage[34] == 2u && stage[35] == 1u &&
         stage[64] == 4u && stage[66] == 0u && stage[67] == 1u && stage[96] == 1u;
+#ifdef RECOMP_PDO_USA_BINDINGS
+    const bool allow_multi_stage = draw->pixel_shader.enabled || draw->has_fixed_stages;
+    if (stage[32] != 1u && !later_diffuse && !allow_multi_stage) return;
+#else
+    const bool allow_multi_stage = false;
     if (stage[32] != 1u && !later_diffuse) return;
+#endif
     RecompD3dDirectionalLighting result = {0};
-    for (uint32_t channel = 0u; channel < 2u; ++channel) {
-        uint32_t op = stage[channel * 4u], arg1 = stage[channel * 4u + 2u], arg2 = stage[channel * 4u + 3u];
-        bool first = op == 2u || op == 4u, second = op == 3u || op == 4u;
-        if (!first && !second) return;
-        if ((first && arg1 > 2u) || (second && arg2 > 2u)) return;
-        result.stage[channel * 2u] = (first && arg1 == 2u) || (second && arg2 == 2u);
-        result.stage[channel * 2u + 1u] = (float)((first && arg1 < 2u) + (second && arg2 < 2u));
+    if (!allow_multi_stage) {
+        for (uint32_t channel = 0u; channel < 2u; ++channel) {
+            uint32_t op = stage[channel * 4u], arg1 = stage[channel * 4u + 2u], arg2 = stage[channel * 4u + 3u];
+            bool first = op == 2u || op == 4u, second = op == 3u || op == 4u;
+            if (!first && !second) return;
+            if ((first && arg1 > 2u) || (second && arg2 > 2u)) return;
+            result.stage[channel * 2u] = (first && arg1 == 2u) || (second && arg2 == 2u);
+            result.stage[channel * 2u + 1u] = (float)((first && arg1 < 2u) + (second && arg2 < 2u));
+        }
+        if (later_diffuse) result.stage[1] = 1.0f;
+    } else {
+        result.stage[0] = 1.0f; result.stage[1] = 1.0f;
+        result.stage[2] = 1.0f; result.stage[3] = 1.0f;
     }
-    if (later_diffuse) result.stage[1] = 1.0f;
     const float *m = (const float *)(const void *)guest_span(device + DOA3_DEVICE_MATERIAL, 0x44u);
     if (!m) return;
     for (uint32_t i = 0u; i < 17u; ++i) if (!isfinite(m[i])) return;
@@ -2899,11 +3339,38 @@ static void submit_doa3_draw(uint32_t primitive, uint32_t count,
        need not build one. Counted as submitted, as the frame adapter would. */
     if (recomp_d3d_frame_adapter_gpu_work_suppressed()) { ++draw_submitted; return; }
     uint32_t device = *recomp_memory_u32(D3D_DEVICE_GLOBAL);
+#ifdef RECOMP_PDO_USA_BINDINGS
+    /* Clear D3DCREATE_PUREDEVICE (bit 0x10 at device+8) so D3D8 4928 keeps
+       shadowing SetVertexShaderConstant and SetPixelShader into device RAM. */
+    if (device != 0u && guest_span(device + 8u, 4u) != NULL) {
+        uint32_t *dev_flags = recomp_memory_u32(device + 8u);
+        if ((*dev_flags & 0x10u) != 0u) *dev_flags &= ~0x10u;
+    }
+#endif
     uint32_t fvf = device ? *recomp_memory_u32(device + D3D_VERTEX_SHADER_HANDLE_OFFSET) : 0u;
     uint32_t triangles = recomp_d3d_draw_triangle_count(primitive, count);
     RecompD3dVertexLayout layout;
-    RecompD3dPresenterCommand command = {0};
+    /* Reuse a single static draw command and clear only the small scalar header,
+       enabled flags, and tail (~750 B) instead of zeroing the entire ~8.5 KB
+       struct (program[136][4], program_constants[192][4], directional) per draw. */
+    static RecompD3dPresenterCommand command;
     RecompD3dPresenterDrawCommand *draw = &command.data.draw;
+    memset(draw, 0, offsetof(RecompD3dPresenterDrawCommand, program));
+    draw->has_program_attrs = false;
+    draw->program_alpha_mask = false;
+    draw->program_mask_lod_bias = 0.0f;
+    draw->program_hash_hint = 0u;
+    draw->program_attrs_hash_hint = 0u;
+    draw->pixel_shader_hash_hint = 0u;
+    draw->extra_textures[0].has_texture = false;
+    draw->extra_textures[1].has_texture = false;
+    draw->extra_textures[2].has_texture = false;
+    draw->has_tex_transforms = false;
+    draw->has_fixed_stages = false;
+    draw->pixel_shader.enabled = false;
+    draw->directional.enabled = false;
+    memset(&draw->fog, 0,
+           sizeof(*draw) - offsetof(RecompD3dPresenterDrawCommand, fog));
     /* Identity indices shared by every non-indexed draw (at most 65536). */
     static uint16_t sequential[65536];
     const char *decline = NULL;
@@ -2913,6 +3380,19 @@ static void submit_doa3_draw(uint32_t primitive, uint32_t count,
         *recomp_memory_u32(DOA3_POINT_STATE + 8u) ? 3u : 0u;
     if ((fvf & 1u) != 0u) {
         if (!attach_vertex_program(fvf, device, draw)) {
+            uint32_t found = 0u;
+            for (uint32_t i = 0u; i < draw_declined_program_used; ++i) {
+                if (draw_declined_program_handles[i] == fvf) {
+                    ++draw_declined_program_counts[i];
+                    found = 1u;
+                    break;
+                }
+            }
+            if (!found && draw_declined_program_used < 16u) {
+                draw_declined_program_handles[draw_declined_program_used] = fvf;
+                draw_declined_program_counts[draw_declined_program_used] = 1u;
+                ++draw_declined_program_used;
+            }
             decline = "doa3-program";
             goto finished;
         }
@@ -2920,9 +3400,38 @@ static void submit_doa3_draw(uint32_t primitive, uint32_t count,
     }
     if (!device || (!triangles && primitive != RECOMP_D3D_PT_POINTLIST &&
             (primitive != 2u || count < 2u || count % 2u)) ||
-        !count || count > 65536u ||
-        !recomp_d3d_fvf_layout(fvf, &layout) || stride < layout.stride ||
+        !count || count > 65536u) {
+        decline = "doa3-layout";
+        goto finished;
+    }
+    if (draw->has_program_attrs) {
+#ifdef RECOMP_PDO_USA_BINDINGS
+        memset(&layout, 0, sizeof layout);
+        layout.stride = pdo_program_attrs_min_stride(draw->program_attrs);
+        layout.normal_offset = RECOMP_D3D_FVF_ABSENT;
+        layout.diffuse_offset = RECOMP_D3D_FVF_ABSENT;
+        layout.specular_offset = RECOMP_D3D_FVF_ABSENT;
+        layout.texcoord_offset = RECOMP_D3D_FVF_ABSENT;
+        if (layout.stride == 0u || stride < layout.stride) {
+            decline = "doa3-layout";
+            goto finished;
+        }
+#endif
+    } else if (!recomp_d3d_fvf_layout(fvf, &layout) || stride < layout.stride ||
         (fvf >> 16u) != 0u) {
+        uint32_t found = 0u;
+        for (uint32_t i = 0u; i < draw_declined_layout_used; ++i) {
+            if (draw_declined_layout_fvfs[i] == fvf) {
+                ++draw_declined_layout_counts[i];
+                found = 1u;
+                break;
+            }
+        }
+        if (!found && draw_declined_layout_used < 16u) {
+            draw_declined_layout_fvfs[draw_declined_layout_used] = fvf;
+            draw_declined_layout_counts[draw_declined_layout_used] = 1u;
+            ++draw_declined_layout_used;
+        }
         decline = "doa3-layout";
         goto finished;
     }
@@ -2986,17 +3495,30 @@ static void submit_doa3_draw(uint32_t primitive, uint32_t count,
         decline = "doa3-target";
         goto finished;
     }
-    if (primitive == RECOMP_D3D_PT_POINTLIST) {
+    if (primitive == RECOMP_D3D_PT_POINTLIST && !draw->program_count) {
         if (!expand_doa3_points(device, stage, stride, &layout, draw)) {
             decline = "doa3-points";
             goto finished;
         }
     }
+    if (*recomp_memory_u32(device + DOA3_DEVICE_PIXEL_SHADER) != 0u) {
+        ++draw_pixel_shader_nonzero;
+    }
+    for (uint32_t st = 0u; st < 4u; ++st) {
+        if (recomp_d3d_texture_adapter_stage(st) != NULL) ++draw_stage_bound[st];
+    }
     attach_texture(stage, draw);
     attach_frame_buffer_texture(device, draw);
+#ifdef RECOMP_PDO_USA_BINDINGS
+    for (uint32_t st = 1u; st < 4u; ++st) {
+        attach_extra_texture(st, &draw->extra_textures[st - 1u]);
+    }
+    attach_pdo_pixel_shader(device, draw);
+    attach_pdo_fixed_stages_and_uv(device, layout.pretransformed, draw);
+#endif
     attach_doa3_lighting(device, &layout, draw);
     attach_doa3_reflection_texgen(device, &layout, draw);
-    attach_doa3_fog(&layout, draw);
+    attach_doa3_fog(device, &layout, draw);
     if (attach_doa3_water(device, &layout, draw)) { ++draw_submitted; goto finished; }
     /* XYZRHW without a diffuse field supplies white, including alpha. */
     if (layout.pretransformed && layout.diffuse_offset == RECOMP_D3D_FVF_ABSENT &&

@@ -718,7 +718,7 @@ extern "C" void recomp_android_touch_draw_imgui(float width, float height)
                 IM_COL32(0, 220, 255, 185), M.radius * 1.3f, 0, 3.0f);
 
     // Header
-    const char *title = "PROJECT TENSHIN — DOA3++ MENU";
+    const char *title = "REPLICANTDRAGOON — PANZER DRAGOON ORTA";
     const ImVec2 title_sz = font->CalcTextSizeA(M.font_title, FLT_MAX, 0.0f, title);
     dl->AddText(font, M.font_title,
                 ImVec2(M.header.x + (M.header.w - title_sz.x) * 0.5f,

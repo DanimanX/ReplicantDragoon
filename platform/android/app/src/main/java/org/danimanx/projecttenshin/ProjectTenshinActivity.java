@@ -8,6 +8,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.DocumentsContract;
+import android.util.Log;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.LinearLayout;
@@ -186,11 +187,50 @@ public class ProjectTenshinActivity extends SDLActivity {
     }
 
     private File getDiscDir() {
-        File base = getExternalFilesDir(null);
-        if (base == null) base = getFilesDir();
-        File discDir = new File(base, "disc");
-        if (!discDir.exists()) discDir.mkdirs();
-        return discDir;
+        File ext = getExternalFilesDir(null);
+        if (ext != null) {
+            File extDisc = new File(ext, "disc");
+            if (isDirWritable(extDisc)) {
+                return extDisc;
+            }
+        }
+        File intDisc = new File(getFilesDir(), "disc");
+        if (!intDisc.exists()) intDisc.mkdirs();
+        return intDisc;
+    }
+
+    private static boolean isDirWritable(File dir) {
+        try {
+            if (!dir.exists() && !dir.mkdirs()) return false;
+            File probe = new File(dir, ".rd_write_probe");
+            try (FileOutputStream fos = new FileOutputStream(probe)) {
+                fos.write(1);
+            }
+            //noinspection ResultOfMethodCallIgnored
+            probe.delete();
+            return true;
+        } catch (Throwable t) {
+            Log.w("ReplicantDragoon", "Directory not writable: " + dir + ": " + t);
+            return false;
+        }
+    }
+
+    private void showErrorAndRetry(String title, String message) {
+        if (isFinishing() || isDestroyed()) {
+            finishDiscPick("", message, false);
+            return;
+        }
+        new AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setCancelable(false)
+            .setPositiveButton("Try Again", (d, w) -> showDiscPrompt(
+                "Panzer Dragoon Orta Disc",
+                "Select your Panzer Dragoon Orta (USA) Xbox .iso image (from Internal Storage / Downloads) "
+                + "or extracted disc folder containing default.xbe."
+            ))
+            .setNegativeButton("Cancel", (d, w) -> finishDiscPick("", message, false))
+            .show();
     }
 
     @Override
@@ -200,7 +240,8 @@ public class ProjectTenshinActivity extends SDLActivity {
                 finishDiscPick("", "No ISO selected.", false);
                 return;
             }
-            extractIsoFromUri(data.getData());
+            final Uri isoUri = data.getData();
+            getWindow().getDecorView().post(() -> extractIsoFromUri(isoUri));
             return;
         }
         if (requestCode == REQ_PICK_DISC_TREE) {
@@ -208,13 +249,13 @@ public class ProjectTenshinActivity extends SDLActivity {
                 finishDiscPick("", "No folder selected.", false);
                 return;
             }
-            Uri treeUri = data.getData();
+            final Uri treeUri = data.getData();
             try {
                 getContentResolver().takePersistableUriPermission(
                     treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
             } catch (Exception ignored) {
             }
-            copyDiscFromTree(treeUri);
+            getWindow().getDecorView().post(() -> copyDiscFromTree(treeUri));
             return;
         }
         super.onActivityResult(requestCode, resultCode, data);
@@ -319,23 +360,27 @@ public class ProjectTenshinActivity extends SDLActivity {
                     });
                 final String finalPath = xbePath;
                 runOnUiThread(() -> {
-                    progressDlg.dismiss();
+                    try { progressDlg.dismiss(); } catch (Throwable ignored) {}
                     applyImmersiveMode();
                     if (finalPath.isEmpty()) {
-                        finishDiscPick("", "ISO extracted, but default.xbe was not found.", false);
+                        showErrorAndRetry("ISO Extraction Failed",
+                            "ISO extracted, but default.xbe was not found inside the image.");
                     } else {
                         finishDiscPick(finalPath, "Extracted ISO: " + finalPath, true);
                     }
                 });
-            } catch (Exception e) {
+            } catch (Throwable e) {
+                Log.e("ReplicantDragoon", "ISO extraction failed for uri=" + isoUri, e);
                 final String err = e.getMessage() != null ? e.getMessage() : e.toString();
                 runOnUiThread(() -> {
-                    progressDlg.dismiss();
+                    try { progressDlg.dismiss(); } catch (Throwable ignored) {}
                     applyImmersiveMode();
-                    finishDiscPick("", "ISO extraction failed: " + err, false);
+                    showErrorAndRetry("ISO Extraction Failed",
+                        "Could not extract the selected ISO:\n\n" + err
+                        + "\n\nTip: Pick the uncompressed .iso file directly from Internal Storage / Downloads.");
                 });
             }
-        }, "ProjectTenshinIsoExtract").start();
+        }, "ReplicantDragoonIsoExtract").start();
     }
 
     private void copyDiscFromTree(Uri treeUri) {
@@ -453,14 +498,15 @@ public class ProjectTenshinActivity extends SDLActivity {
                     applyImmersiveMode();
                     finishDiscPick(finalPath, "Imported: " + finalPath, !finalPath.isEmpty());
                 });
-            } catch (Exception e) {
+            } catch (Throwable e) {
+                Log.e("ReplicantDragoon", "Disc copy failed for uri=" + treeUri, e);
                 final String err = e.getMessage() != null ? e.getMessage() : e.toString();
                 runOnUiThread(() -> {
-                    progressDlg.dismiss();
+                    try { progressDlg.dismiss(); } catch (Throwable ignored) {}
                     applyImmersiveMode();
-                    finishDiscPick("", "Copy failed: " + err, false);
+                    showErrorAndRetry("Disc Import Failed", "Could not copy disc folder:\n\n" + err);
                 });
             }
-        }, "ProjectTenshinDiscCopy").start();
+        }, "ReplicantDragoonDiscCopy").start();
     }
 }

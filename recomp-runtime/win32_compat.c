@@ -167,22 +167,53 @@ static void resolve_case_insensitive(char *path, size_t path_size)
     if (access(path, F_OK) == 0) return;
 
     char temp[PATH_MAX];
-    if (strlen(path) >= sizeof(temp)) return;
-    strcpy(temp, path);
+    size_t orig_len = strlen(path);
+    if (orig_len >= sizeof(temp)) return;
+    memcpy(temp, path, orig_len + 1);
 
     char resolved[PATH_MAX];
     size_t res_len = 0;
     resolved[0] = '\0';
 
-    char *saveptr = NULL;
-    bool is_absolute = (temp[0] == '/');
-    if (is_absolute) {
+    /* Find the longest existing directory prefix by scanning backwards from
+       the end of the path. This avoids calling access()/opendir() on
+       traverse-only ancestor directories (e.g., Android /data/data or
+       /data/user/0 under SELinux, which return EACCES) and avoids redundant
+       syscalls on known-good prefixes. */
+    size_t suffix_offset = 0;
+    {
+        char probe[PATH_MAX];
+        memcpy(probe, temp, orig_len + 1);
+        size_t pos = orig_len;
+        while (pos > 0) {
+            while (pos > 0 && probe[pos - 1] != '/') --pos;
+            if (pos == 0) break;
+            size_t prefix_len = (pos == 1) ? 1 : (pos - 1);
+            char saved = probe[prefix_len];
+            probe[prefix_len] = '\0';
+            struct stat st;
+            if (strchr(probe, '*') == NULL && strchr(probe, '?') == NULL &&
+                stat(probe, &st) == 0 && S_ISDIR(st.st_mode)) {
+                memcpy(resolved, probe, prefix_len + 1);
+                res_len = prefix_len;
+                suffix_offset = pos;
+                break;
+            }
+            probe[prefix_len] = saved;
+            if (pos == 1) break;
+            --pos;
+        }
+    }
+
+    if (res_len == 0 && temp[0] == '/') {
         resolved[0] = '/';
         resolved[1] = '\0';
         res_len = 1;
+        suffix_offset = 1;
     }
 
-    char *token = strtok_r(temp, "/", &saveptr);
+    char *saveptr = NULL;
+    char *token = strtok_r(temp + suffix_offset, "/", &saveptr);
     bool missing_parent = false;
 
     while (token != NULL) {
@@ -546,13 +577,21 @@ BOOL ReadFile(
             }
         }
     }
-    ssize_t ret = read(h->fd, lpBuffer, nNumberOfBytesToRead);
-    if (ret < 0) {
-        set_last_error_from_errno();
-        return FALSE;
+    uint8_t *dst = (uint8_t *)lpBuffer;
+    DWORD total = 0;
+    while (total < nNumberOfBytesToRead) {
+        ssize_t ret = read(h->fd, dst + total, nNumberOfBytesToRead - total);
+        if (ret < 0) {
+            if (errno == EINTR) continue;
+            set_last_error_from_errno();
+            if (lpNumberOfBytesRead) *lpNumberOfBytesRead = total;
+            return FALSE;
+        }
+        if (ret == 0) break; /* EOF */
+        total += (DWORD)ret;
     }
     if (lpNumberOfBytesRead) {
-        *lpNumberOfBytesRead = (DWORD)ret;
+        *lpNumberOfBytesRead = total;
     }
     return TRUE;
 }
@@ -591,13 +630,25 @@ BOOL WriteFile(
             }
         }
     }
-    ssize_t ret = write(h->fd, lpBuffer, nNumberOfBytesToWrite);
-    if (ret < 0) {
-        set_last_error_from_errno();
-        return FALSE;
+    const uint8_t *src = (const uint8_t *)lpBuffer;
+    DWORD total = 0;
+    while (total < nNumberOfBytesToWrite) {
+        ssize_t ret = write(h->fd, src + total, nNumberOfBytesToWrite - total);
+        if (ret < 0) {
+            if (errno == EINTR) continue;
+            set_last_error_from_errno();
+            if (lpNumberOfBytesWritten) *lpNumberOfBytesWritten = total;
+            return FALSE;
+        }
+        if (ret == 0) {
+            last_error = 112; /* ERROR_DISK_FULL */
+            if (lpNumberOfBytesWritten) *lpNumberOfBytesWritten = total;
+            return FALSE;
+        }
+        total += (DWORD)ret;
     }
     if (lpNumberOfBytesWritten) {
-        *lpNumberOfBytesWritten = (DWORD)ret;
+        *lpNumberOfBytesWritten = total;
     }
     return TRUE;
 }
