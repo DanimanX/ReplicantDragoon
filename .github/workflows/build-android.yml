@@ -51,9 +51,10 @@ jobs:
           export TENSHIN_VERSION="$VER"
           chmod +x platform/android/build_apk.sh platform/android/gradlew tools/build-android-game.sh
           platform/android/build_apk.sh
-          APK="dist/ProjectTenshin-${VER}-android-arm64.apk"
           OUT_APK="dist/ReplicantDragoon-${VER}-android-arm64.apk"
-          mv "$APK" "$OUT_APK"
+          if [ ! -f "$OUT_APK" ] && [ -f "dist/ProjectTenshin-${VER}-android-arm64.apk" ]; then
+            mv "dist/ProjectTenshin-${VER}-android-arm64.apk" "$OUT_APK"
+          fi
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$OUT_APK"
           (cd dist && sha256sum "$(basename "$OUT_APK")" > "$(basename "$OUT_APK").sha256")
           ls -lh dist/

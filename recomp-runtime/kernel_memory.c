@@ -359,6 +359,11 @@ uint32_t recomp_kernel_allocate_pool(uint32_t size)
     return allocate_guest(size, 4u, PAGE_READWRITE, ALLOCATION_POOL);
 }
 
+uint32_t recomp_kernel_allocate_pool_aligned(uint32_t size, uint32_t alignment)
+{
+    return allocate_guest(size, alignment, PAGE_READWRITE, ALLOCATION_POOL);
+}
+
 void recomp_kernel_free_pool(uint32_t base)
 {
     free_guest(base);

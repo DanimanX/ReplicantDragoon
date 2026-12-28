@@ -184,6 +184,7 @@ uint32_t recomp_kernel_av_send_tv_encoder_option(
 
 /* Plain guest allocation operations shared by kernel models. */
 uint32_t recomp_kernel_allocate_pool(uint32_t size);
+uint32_t recomp_kernel_allocate_pool_aligned(uint32_t size, uint32_t alignment);
 void recomp_kernel_free_pool(uint32_t base);
 
 /* Plain DPC model operations shared by interrupt and timer adapters. */

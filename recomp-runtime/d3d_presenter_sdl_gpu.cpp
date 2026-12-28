@@ -881,6 +881,7 @@ struct RecompD3dPresenter {
     std::deque<AsyncRenderJob> render_queue;
     std::vector<DrawSegment> render_free_segments;
     std::atomic<int32_t> render_tid{0};
+    std::atomic<bool> app_backgrounded{false};
     bool render_busy = false;
     bool render_stop = false;
     uint32_t render_pending_presents = 0u;
@@ -4508,7 +4509,8 @@ void executePresentNow(RecompD3dPresenter *presenter, const RecompOverlayText &o
     SDL_GPUTexture *swapchain_tex = nullptr;
     Uint32 swap_w = 0, swap_h = 0;
     const auto swap_t0 = std::chrono::steady_clock::now();
-    const bool got_swapchain = SDL_WaitAndAcquireGPUSwapchainTexture(
+    const bool got_swapchain = !presenter->app_backgrounded.load(std::memory_order_acquire) &&
+        SDL_WaitAndAcquireGPUSwapchainTexture(
             cmdbuf, presenter->window, &swapchain_tex, &swap_w, &swap_h);
     presenter->second_swap_ms += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - swap_t0).count();
@@ -4706,6 +4708,25 @@ void renderThreadMain(RecompD3dPresenter *p)
         p->render_cv.notify_all();
     }
 }
+
+bool SDLCALL androidLifecycleEventWatch(void *userdata, SDL_Event *event)
+{
+    auto *p = static_cast<RecompD3dPresenter *>(userdata);
+    if (!p || !event) return true;
+    if (event->type == SDL_EVENT_WILL_ENTER_BACKGROUND ||
+        event->type == SDL_EVENT_DID_ENTER_BACKGROUND) {
+        p->app_backgrounded.store(true, std::memory_order_release);
+        if (p->render_thread.joinable()) {
+            std::unique_lock<std::mutex> lock(p->render_mutex);
+            p->render_cv.wait_for(lock, std::chrono::milliseconds(500), [&]() {
+                return p->render_queue.empty() && !p->render_busy;
+            });
+        }
+    } else if (event->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+        p->app_backgrounded.store(false, std::memory_order_release);
+    }
+    return true;
+}
 #endif
 
 struct MainTextures {
@@ -4817,6 +4838,7 @@ RecompD3dPresenterError submitShape(RecompD3dPresenter *p, const RecompD3dPresen
     if (built && mainWidth(p) == old_w && mainHeight(p) == old_h) return RECOMP_D3D_PRESENTER_OK;
     flushSegment(p);
 #ifdef __ANDROID__
+    SDL_RemoveEventWatch(androidLifecycleEventWatch, p);
     if (p->render_thread.joinable()) {
         drainRenderThread(p);
         {
@@ -5300,6 +5322,7 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
     } catch (const std::system_error &) {
     }
 #ifdef __ANDROID__
+    SDL_AddEventWatch(androidLifecycleEventWatch, p);
     try {
         p->render_thread = std::thread(renderThreadMain, p);
         for (int i = 0; i < 50 && p->render_tid.load(std::memory_order_acquire) == 0; ++i) {
@@ -5437,6 +5460,12 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
 #ifdef __ANDROID__
         if (presenter->render_thread.joinable()) {
             pumpEvents(presenter);
+            while (presenter->app_backgrounded.load(std::memory_order_acquire) &&
+                   !presenter->close_requested) {
+                drainRenderThread(presenter);
+                SDL_Delay(16);
+                pumpEvents(presenter);
+            }
             if (presenter->close_requested) {
                 return RECOMP_D3D_PRESENTER_CLOSED;
             }
@@ -6299,6 +6328,7 @@ RecompD3dPresenterError recomp_d3d_presenter_destroy(
     }
     flushSegment(p);
 #ifdef __ANDROID__
+    SDL_RemoveEventWatch(androidLifecycleEventWatch, p);
     if (p->render_thread.joinable()) {
         drainRenderThread(p);
         {

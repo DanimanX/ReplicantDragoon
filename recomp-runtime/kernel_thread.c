@@ -65,6 +65,7 @@ typedef struct GuestThread {
     int32_t priority;
     int32_t base_increment;
     bool exited;
+    bool handle_closed;
     bool waiting;
     bool alertable;
     bool wait_all;
@@ -107,11 +108,27 @@ static GuestThread *find_thread(uint32_t handle)
     if (handle == 0xfffffffeu) return &sched.threads[sched.current_thread];
     for (unsigned i = 0u; i < MAX_THREADS; ++i) {
         if (sched.threads[i].handle != 0u &&
-            (sched.threads[i].handle == handle || sched.threads[i].object == handle)) {
+            ((!sched.threads[i].handle_closed && sched.threads[i].handle == handle) ||
+             sched.threads[i].object == handle)) {
             return &sched.threads[i];
         }
     }
     return NULL;
+}
+
+static void reclaim_thread_slot(unsigned index)
+{
+    GuestThread *candidate = &sched.threads[index];
+    void *running = recomp_native_fiber_current();
+    if (candidate->native_fiber != NULL &&
+        candidate->native_fiber != running &&
+        recomp_native_fiber_owns_stack(candidate->native_fiber)) {
+        recomp_native_fiber_delete(candidate->native_fiber);
+    }
+    if (candidate->object != 0u) {
+        recomp_kernel_free_pool(candidate->object);
+    }
+    memset(candidate, 0, sizeof *candidate);
 }
 
 void recomp_kernel_queue_user_apc(
@@ -249,7 +266,7 @@ static SyntheticEvent *create_event(uint32_t type, uint32_t initial_state)
     for (unsigned i = 0u; i < MAX_EVENTS; ++i) {
         if (sched.events[i].handle == 0u) {
             sched.events[i].handle = sched.next_event_handle;
-            sched.events[i].object = xbox_HeapAlloc(0x10u, 4u);
+            sched.events[i].object = recomp_kernel_allocate_pool(0x10u);
             if (sched.events[i].object == 0u) {
                 sched.events[i].handle = 0u;
                 return NULL;
@@ -613,30 +630,41 @@ static void bridge_ps_create_system_thread_ex(void)
         if (sched.threads[i].handle == 0u) { thread = &sched.threads[i]; break; }
     }
     if (thread == NULL) {
-        /* Reclaim an exited worker slot when a title churns short-lived threads
-           (e.g., Panzer Dragoon Orta's background z:\ file-cache workers). */
-        void *running = recomp_native_fiber_current();
+        /* First reclaim an exited thread whose handle was already closed via
+           NtClose so open handles awaiting join (e.g., PDO's z:\ cache worker
+           handle in WaitForSingleObjectEx) are never invalidated early. */
+        for (unsigned i = 1u; i < MAX_THREADS; ++i) {
+            if (i == sched.current_thread || !sched.threads[i].exited ||
+                !sched.threads[i].handle_closed) continue;
+            reclaim_thread_slot(i);
+            thread = &sched.threads[i];
+            break;
+        }
+    }
+    if (thread == NULL) {
+        /* Fallback: if all slots are occupied by unclosed exited threads,
+           reclaim the oldest (smallest handle) exited slot. */
+        unsigned oldest = MAX_THREADS;
         for (unsigned i = 1u; i < MAX_THREADS; ++i) {
             if (i == sched.current_thread || !sched.threads[i].exited) continue;
-            GuestThread *candidate = &sched.threads[i];
-            if (candidate->native_fiber != NULL &&
-                candidate->native_fiber != running &&
-                recomp_native_fiber_owns_stack(candidate->native_fiber)) {
-                recomp_native_fiber_delete(candidate->native_fiber);
+            if (oldest == MAX_THREADS ||
+                sched.threads[i].handle < sched.threads[oldest].handle) {
+                oldest = i;
             }
-            if (candidate->object != 0u) {
-                xbox_HeapFree(candidate->object);
-            }
-            memset(candidate, 0, sizeof *candidate);
-            thread = candidate;
-            break;
+        }
+        if (oldest < MAX_THREADS) {
+            reclaim_thread_slot(oldest);
+            thread = &sched.threads[oldest];
         }
     }
     if (thread == NULL) recomp_stop(2, "thread:capacity");
     if (stack_size < 0x4000u) stack_size = 0x4000u;
     stack_size = (stack_size + 0xfffu) & ~0xfffu;
-    uint32_t allocation = xbox_HeapAlloc(stack_size + tls_size + extension + 0x204u, 0x1000u);
+    uint32_t allocation = recomp_kernel_allocate_pool_aligned(
+        stack_size + tls_size + extension + 0x204u, 0x1000u);
     if (allocation == 0u) {
+        fprintf(stderr, "recomp thread: alloc failed size=0x%x entry=0x%08x context1=0x%08x\n",
+                stack_size + tls_size + extension + 0x204u, entry, context1);
         kernel_return(10u, 0xc000009au);
         return;
     }
@@ -1062,13 +1090,23 @@ int recomp_kernel_yield(void)
 
 int recomp_kernel_thread_close_handle(uint32_t handle)
 {
+    if (handle == 0u) return 0;
     for (unsigned i = 0u; i < MAX_EVENTS; ++i) {
-        if (sched.events[i].handle == handle && handle != 0u) {
+        if (sched.events[i].handle == handle) {
             if (sched.events[i].object != 0u) {
-                xbox_HeapFree(sched.events[i].object);
+                recomp_kernel_free_pool(sched.events[i].object);
             }
             sched.events[i].handle = 0u;
             sched.events[i].object = 0u;
+            return 1;
+        }
+    }
+    for (unsigned i = 1u; i < MAX_THREADS; ++i) {
+        if (sched.threads[i].handle == handle && !sched.threads[i].handle_closed) {
+            sched.threads[i].handle_closed = true;
+            if (sched.threads[i].exited && i != sched.current_thread) {
+                reclaim_thread_slot(i);
+            }
             return 1;
         }
     }

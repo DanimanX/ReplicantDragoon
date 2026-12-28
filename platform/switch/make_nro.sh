@@ -17,7 +17,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 OUT="$(mkdir -p "${1:-dist}" && cd "${1:-dist}" && pwd)"
-VERSION="${TENSHIN_VERSION:-1.1.1}"
+VERSION="${TENSHIN_VERSION:-1.1.2}"
 VERSION="${VERSION#v}"
 
 DEVKITPRO="${DEVKITPRO:-/opt/devkitpro}"
