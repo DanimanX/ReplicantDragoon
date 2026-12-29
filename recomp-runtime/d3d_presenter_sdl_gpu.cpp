@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "d3d_presenter.h"
+#include "custom_textures.h"
 #include "input_keyboard_win32.h"
 #include "overlay_sdl_gpu.h"
 #include "screenshot.h"
@@ -218,6 +219,7 @@ float3 water_trace(float3 p, float3 r, float2 pixel, thread float &hit, constant
 
 struct TextureEntry {
     bool used = false;
+    bool is_custom = false;
     uint32_t data = 0;
     uint32_t format_byte = 0;
     uint32_t width = 0;
@@ -908,6 +910,7 @@ struct AsyncRenderJob {
     uint32_t upload_block_bytes = 0u;
     uint8_t upload_bpp = 4u;
     bool upload_decompress_dxt = false;
+    bool upload_gen_mips = false;
     bool gamma_enabled = false;
     std::vector<float> gamma_ramp;
     bool clear_color = false;
@@ -1048,6 +1051,7 @@ struct RecompD3dPresenter {
     bool bc1_supported = true;
     bool bc2_supported = true;
     bool bc3_supported = true;
+    bool bc7_supported = false;
     bool simple_water = false;
 
     /* Modern water reads the scene drawn before it: a color copy taken at
@@ -1577,7 +1581,9 @@ SDL_GPUSampler *lookupDrawSampler(RecompD3dPresenter *presenter, uint32_t addres
     desc.address_mode_u = hostAddressMode(u);
     desc.address_mode_v = hostAddressMode(v);
     desc.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
-    desc.enable_anisotropy = false;
+    const float aniso = (!point && !no_mip) ? recomp_custom_textures_anisotropy() : 1.0f;
+    desc.enable_anisotropy = aniso > 1.0f;
+    desc.max_anisotropy = aniso > 1.0f ? aniso : 1.0f;
     desc.max_lod = no_mip ? 0.0f : 1000.0f;
     presenter->address_samplers[u][v][fidx] = SDL_CreateGPUSampler(presenter->device, &desc);
     return presenter->address_samplers[u][v][fidx] ? presenter->address_samplers[u][v][fidx] : presenter->filter_sampler;
@@ -1658,6 +1664,65 @@ struct TextureView {
     bool is_backbuffer = false;
     bool is_front_buffer = false;
 };
+
+static bool decodeGuestMip0ToBgra8(
+    const RecompD3dTextureDesc &desc,
+    const void *texture_bytes,
+    uint32_t texture_byte_count,
+    const uint8_t *padded_palette,
+    std::vector<uint8_t> &out_bgra)
+{
+    if (!texture_bytes || desc.width == 0u || desc.height == 0u) return false;
+    const size_t texels = static_cast<size_t>(desc.width) * desc.height;
+    out_bgra.resize(texels * 4u);
+    const auto *src = static_cast<const uint8_t *>(texture_bytes);
+    const bool palettized = desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_P8;
+    const bool linear_tex = desc.linear && isLinearTextureFormat(desc.format_byte);
+    const bool compressed = desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1 ||
+                            desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT3 ||
+                            desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT5;
+    if (compressed) {
+        const uint32_t block_bytes = (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1) ? 8u : 16u;
+        const size_t need = static_cast<size_t>((desc.width + 3u) / 4u) * ((desc.height + 3u) / 4u) * block_bytes;
+        if (need > texture_byte_count) return false;
+        decodeDxtMipToBgra8(desc.format_byte, src, out_bgra.data(), desc.width, desc.height);
+        return true;
+    }
+    if (linear_tex) {
+        unpackLinearTextureToBgra8(desc, src, out_bgra.data());
+        return true;
+    }
+    if (palettized) {
+        if (!padded_palette || texels > texture_byte_count) return false;
+        std::vector<uint8_t> idx(texels);
+        if (!recomp_d3d_texture_unswizzle(src, idx.data(), desc.width, desc.height, 1u)) return false;
+        for (size_t i = 0u; i < texels; ++i) {
+            std::memcpy(out_bgra.data() + i * 4u, padded_palette + idx[i] * 4u, 4u);
+        }
+        return true;
+    }
+    if (!desc.linear && isSwizzledTextureFormat(desc.format_byte)) {
+        const uint32_t texel_bytes = desc.bits_per_pixel / 8u;
+        if (texel_bytes == 0u || texels * texel_bytes > texture_byte_count) return false;
+        if (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_A8R8G8B8) {
+            return recomp_d3d_texture_unswizzle(src, out_bgra.data(), desc.width, desc.height, 4u);
+        }
+        std::vector<uint8_t> raw(texels * texel_bytes);
+        if (!recomp_d3d_texture_unswizzle(src, raw.data(), desc.width, desc.height, texel_bytes)) return false;
+        if (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_A8) {
+            for (size_t i = 0u; i < texels; ++i) {
+                out_bgra[i * 4u + 0u] = 0xffu;
+                out_bgra[i * 4u + 1u] = 0xffu;
+                out_bgra[i * 4u + 2u] = 0xffu;
+                out_bgra[i * 4u + 3u] = raw[i];
+            }
+            return true;
+        }
+        convertRowMajorToBgra8(desc.format_byte, raw.data(), static_cast<uint32_t>(texels), out_bgra.data());
+        return true;
+    }
+    return false;
+}
 
 SDL_GPUTexture *prepareTextureView(RecompD3dPresenter *presenter, const TextureView &view)
 {
@@ -1817,6 +1882,12 @@ SDL_GPUTexture *prepareTextureView(RecompD3dPresenter *presenter, const TextureV
             if (linear_tex && view.texture_bytes != nullptr && view.texture_byte_count > 0u) {
                 const uint64_t fp = get_fingerprint();
                 if (entry.fingerprint != fp) {
+                    if (entry.is_custom) {
+                        unindexTexture(presenter, it->second);
+                        retireTexture(presenter, entry);
+                        entry.used = false;
+                        break;
+                    }
                     // Queued draws sampled the old contents; record them before the upload.
                     if (!presenter->segment.draws.empty()) flushSegment(presenter);
                     const uint32_t tbuf_size = desc.width * desc.height * 4u;
@@ -1864,6 +1935,178 @@ SDL_GPUTexture *prepareTextureView(RecompD3dPresenter *presenter, const TextureV
         }
     }
 
+    // Custom HD texture dump & replacement (cache-miss path only: zero overhead on hits)
+    bool uploaded_custom = false;
+    SDL_GPUTexture *custom_gpu_tex = nullptr;
+    const bool custom_active = recomp_custom_textures_active();
+    const bool dump_enabled = recomp_custom_textures_dump_enabled();
+    if ((custom_active || dump_enabled) && view.texture_bytes != nullptr && view.texture_byte_count > 0u) {
+        const uint64_t content_hash = recomp_custom_texture_hash(
+            desc, view.texture_bytes, view.texture_byte_count,
+            palettized ? padded_palette : nullptr, palettized ? kPaletteBytes : 0u);
+        if (dump_enabled && content_hash != 0u) {
+            std::vector<uint8_t> dump_bgra;
+            if (decodeGuestMip0ToBgra8(desc, view.texture_bytes, view.texture_byte_count,
+                                       palettized ? padded_palette : nullptr, dump_bgra)) {
+                recomp_custom_textures_dump_bgra8(desc, content_hash, dump_bgra.data(), desc.width, desc.height);
+            }
+        }
+        RecompCustomTextureImage hd;
+        if (custom_active && content_hash != 0u && recomp_custom_textures_load(content_hash, hd) &&
+            hd.width > 0u && hd.height > 0u && !hd.pixels.empty()) {
+            SDL_GPUTextureFormat hd_fmt = SDL_GPU_TEXTUREFORMAT_INVALID;
+            uint32_t hd_block_bytes = 0u;
+            bool hd_sw_decode = false;
+            uint32_t hd_sw_dxt_fmt = 0u;
+            switch (hd.format) {
+            case RecompCustomTextureFormat::BGRA8:
+                hd_fmt = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+                break;
+            case RecompCustomTextureFormat::RGBA8:
+                hd_fmt = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+                break;
+            case RecompCustomTextureFormat::BC1:
+                if (presenter->bc1_supported) { hd_fmt = SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM; hd_block_bytes = 8u; }
+                else { hd_fmt = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM; hd_sw_decode = true; hd_sw_dxt_fmt = RECOMP_D3D_TEXTURE_FORMAT_DXT1; }
+                break;
+            case RecompCustomTextureFormat::BC2:
+                if (presenter->bc2_supported) { hd_fmt = SDL_GPU_TEXTUREFORMAT_BC2_RGBA_UNORM; hd_block_bytes = 16u; }
+                else { hd_fmt = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM; hd_sw_decode = true; hd_sw_dxt_fmt = RECOMP_D3D_TEXTURE_FORMAT_DXT3; }
+                break;
+            case RecompCustomTextureFormat::BC3:
+                if (presenter->bc3_supported) { hd_fmt = SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM; hd_block_bytes = 16u; }
+                else { hd_fmt = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM; hd_sw_decode = true; hd_sw_dxt_fmt = RECOMP_D3D_TEXTURE_FORMAT_DXT5; }
+                break;
+            case RecompCustomTextureFormat::BC7:
+                if (presenter->bc7_supported) { hd_fmt = SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM; hd_block_bytes = 16u; }
+                break;
+            }
+            if (hd_sw_decode) {
+                std::vector<uint8_t> decoded;
+                size_t total_bgra = 0u;
+                {
+                    uint32_t cw = hd.width, ch = hd.height;
+                    for (uint32_t lvl = 0u; lvl < hd.mip_levels; ++lvl) {
+                        total_bgra += static_cast<size_t>(cw) * ch * 4u;
+                        cw = cw > 1u ? cw / 2u : 1u;
+                        ch = ch > 1u ? ch / 2u : 1u;
+                    }
+                }
+                decoded.resize(total_bgra);
+                const uint32_t bsz = (hd_sw_dxt_fmt == RECOMP_D3D_TEXTURE_FORMAT_DXT1) ? 8u : 16u;
+                uint32_t cw = hd.width, ch = hd.height;
+                size_t soff = 0u, doff = 0u;
+                for (uint32_t lvl = 0u; lvl < hd.mip_levels; ++lvl) {
+                    const size_t msz = static_cast<size_t>((cw + 3u) / 4u) * ((ch + 3u) / 4u) * bsz;
+                    if (soff + msz > hd.pixels.size()) break;
+                    decodeDxtMipToBgra8(hd_sw_dxt_fmt, hd.pixels.data() + soff, decoded.data() + doff, cw, ch);
+                    soff += msz;
+                    doff += static_cast<size_t>(cw) * ch * 4u;
+                    cw = cw > 1u ? cw / 2u : 1u;
+                    ch = ch > 1u ? ch / 2u : 1u;
+                }
+                hd.pixels = std::move(decoded);
+            }
+            if (hd_fmt != SDL_GPU_TEXTUREFORMAT_INVALID) {
+                uint32_t tex_levels = hd.mip_levels;
+                SDL_GPUTextureUsageFlags tex_usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+                bool gen_mips = false;
+                if (hd_block_bytes == 0u && hd.mip_levels == 1u && (hd.width > 1u || hd.height > 1u) &&
+                    SDL_GPUTextureSupportsFormat(presenter->device, hd_fmt, SDL_GPU_TEXTURETYPE_2D,
+                        SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET)) {
+                    uint32_t max_l = 1u, m = (std::max)(hd.width, hd.height);
+                    while (m > 1u) { m >>= 1u; ++max_l; }
+                    tex_levels = max_l;
+                    tex_usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+                    gen_mips = true;
+                }
+                SDL_GPUTextureCreateInfo hd_info{};
+                hd_info.type = SDL_GPU_TEXTURETYPE_2D;
+                hd_info.format = hd_fmt;
+                hd_info.usage = tex_usage;
+                hd_info.width = hd.width;
+                hd_info.height = hd.height;
+                hd_info.layer_count_or_depth = 1u;
+                hd_info.num_levels = tex_levels;
+                custom_gpu_tex = SDL_CreateGPUTexture(presenter->device, &hd_info);
+                if (custom_gpu_tex) {
+                    ++presenter->second_tex_uploads;
+#ifdef __ANDROID__
+                    if (presenter->render_thread.joinable()) {
+                        AsyncRenderJob job{};
+                        job.kind = AsyncRenderJob::Kind::UploadTexture;
+                        job.upload_dst = custom_gpu_tex;
+                        job.upload_w = hd.width;
+                        job.upload_h = hd.height;
+                        job.upload_levels = hd.mip_levels;
+                        job.upload_block_bytes = hd_block_bytes;
+                        job.upload_bpp = 4u;
+                        job.upload_decompress_dxt = (hd_block_bytes == 0u && hd.mip_levels > 1u);
+                        job.upload_gen_mips = gen_mips;
+                        job.upload_data = std::move(hd.pixels);
+                        {
+                            std::lock_guard<std::mutex> lock(presenter->render_mutex);
+                            presenter->render_queue.push_back(std::move(job));
+                        }
+                        presenter->render_cv.notify_one();
+                        uploaded_custom = true;
+                    } else
+#endif
+                    {
+                        drainRenderThread(presenter);
+                        SDL_GPUTransferBuffer *tbuf = acquireTexTransfer(
+                            presenter, static_cast<uint32_t>(hd.pixels.size()));
+                        if (tbuf) {
+                            void *map = SDL_MapGPUTransferBuffer(presenter->device, tbuf, true);
+                            if (map) {
+                                std::memcpy(map, hd.pixels.data(), hd.pixels.size());
+                                SDL_UnmapGPUTransferBuffer(presenter->device, tbuf);
+                                SDL_GPUCommandBuffer *cmdbuf = getCommandBuffer(presenter);
+                                SDL_GPUCopyPass *cpass = SDL_BeginGPUCopyPass(cmdbuf);
+                                if (cpass) {
+                                    if (hd_block_bytes > 0u) {
+                                        uint32_t cw = hd.width, ch = hd.height, coff = 0u;
+                                        for (uint32_t lvl = 0u; lvl < hd.mip_levels; ++lvl) {
+                                            SDL_GPUTextureTransferInfo src_info{tbuf, coff, 0, 0};
+                                            SDL_GPUTextureRegion dst_reg{custom_gpu_tex, lvl, 0, 0, 0, 0, cw, ch, 1};
+                                            SDL_UploadToGPUTexture(cpass, &src_info, &dst_reg, false);
+                                            coff += ((cw + 3u) / 4u) * hd_block_bytes * ((ch + 3u) / 4u);
+                                            cw = cw > 1u ? cw / 2u : 1u;
+                                            ch = ch > 1u ? ch / 2u : 1u;
+                                        }
+                                    } else if (hd.mip_levels > 1u) {
+                                        uint32_t cw = hd.width, ch = hd.height, coff = 0u;
+                                        for (uint32_t lvl = 0u; lvl < hd.mip_levels; ++lvl) {
+                                            SDL_GPUTextureTransferInfo src_info{tbuf, coff, cw, ch};
+                                            SDL_GPUTextureRegion dst_reg{custom_gpu_tex, lvl, 0, 0, 0, 0, cw, ch, 1};
+                                            SDL_UploadToGPUTexture(cpass, &src_info, &dst_reg, false);
+                                            coff += cw * ch * 4u;
+                                            cw = cw > 1u ? cw / 2u : 1u;
+                                            ch = ch > 1u ? ch / 2u : 1u;
+                                        }
+                                    } else {
+                                        SDL_GPUTextureTransferInfo src_info{tbuf, 0, hd.width, hd.height};
+                                        SDL_GPUTextureRegion dst_reg{custom_gpu_tex, 0, 0, 0, 0, 0, hd.width, hd.height, 1};
+                                        SDL_UploadToGPUTexture(cpass, &src_info, &dst_reg, false);
+                                    }
+                                    SDL_EndGPUCopyPass(cpass);
+                                    if (gen_mips) SDL_GenerateMipmapsForGPUTexture(cmdbuf, custom_gpu_tex);
+                                    uploaded_custom = true;
+                                }
+                            }
+                        }
+                        if (!uploaded_custom) {
+                            SDL_ReleaseGPUTexture(presenter->device, custom_gpu_tex);
+                            custom_gpu_tex = nullptr;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    SDL_GPUTexture *gpu_tex = custom_gpu_tex;
+    if (!uploaded_custom) {
     const bool expand_a8 = desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_A8 && !presenter->a8_supported;
     const bool decompress_dxt =
         (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1 && !presenter->bc1_supported) ||
@@ -2006,7 +2249,7 @@ SDL_GPUTexture *prepareTextureView(RecompD3dPresenter *presenter, const TextureV
     tex_info.height = desc.height;
     tex_info.layer_count_or_depth = 1;
     tex_info.num_levels = levels;
-    SDL_GPUTexture *gpu_tex = SDL_CreateGPUTexture(presenter->device, &tex_info);
+    gpu_tex = SDL_CreateGPUTexture(presenter->device, &tex_info);
     if (!gpu_tex) return nullptr;
 
     ++presenter->second_tex_uploads;
@@ -2085,6 +2328,7 @@ SDL_GPUTexture *prepareTextureView(RecompD3dPresenter *presenter, const TextureV
             }
         }
     }
+    } // !uploaded_custom
 
     const uint32_t slot = presenter->next_texture_slot;
     TextureEntry &entry = presenter->textures[slot];
@@ -2093,6 +2337,7 @@ SDL_GPUTexture *prepareTextureView(RecompD3dPresenter *presenter, const TextureV
         retireTexture(presenter, entry);
     }
     entry.used = true;
+    entry.is_custom = uploaded_custom;
     entry.data = desc.data;
     entry.format_byte = desc.format_byte;
     entry.width = desc.width;
@@ -6060,6 +6305,9 @@ void renderThreadMain(RecompD3dPresenter *p)
                                 SDL_UploadToGPUTexture(cpass, &src_info, &dst_reg, false);
                             }
                             SDL_EndGPUCopyPass(cpass);
+                            if (job.upload_gen_mips) {
+                                SDL_GenerateMipmapsForGPUTexture(cmdbuf, job.upload_dst);
+                            }
                         }
                     }
                 }
@@ -6526,6 +6774,9 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
     const bool bc3_supported = !force_sw_dxt && SDL_GPUTextureSupportsFormat(
         device, SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM,
         SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    const bool bc7_supported = !force_sw_dxt && SDL_GPUTextureSupportsFormat(
+        device, SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM,
+        SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER);
     const bool simple_water = projecttenshin::vulkan::simple_water_requested();
 
     uint32_t msaa_count = 1u;
@@ -6685,7 +6936,9 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
     p->bc1_supported = bc1_supported;
     p->bc2_supported = bc2_supported;
     p->bc3_supported = bc3_supported;
+    p->bc7_supported = bc7_supported;
     p->simple_water = simple_water;
+    recomp_custom_textures_init(scale);
     p->owner_thread = std::this_thread::get_id();
     const char *performance = std::getenv("RECOMP_PERF_COUNTER");
     p->performance_counter = performance != nullptr && std::strcmp(performance, "1") == 0;
@@ -6709,12 +6962,15 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
     p->draw_index_transfer = itb;
 
     std::fprintf(stderr,
-        "[presenter] initialized driver=%s scale=%.2f resolution=%ux%u window=%ux%u widescreen=%d msaa=%ux depth=%s a8=%d bc=%d%d%d water=%s freedreno=%d\n",
+        "[presenter] initialized driver=%s scale=%.2f resolution=%ux%u window=%ux%u widescreen=%d msaa=%ux depth=%s a8=%d bc=%d%d%d%d water=%s freedreno=%d custom_tex=%u(%s,aniso=%.0fx)\n",
         SDL_GetGPUDeviceDriver(device), scale, main_w, main_h, win_w, win_h, widescreen ? 1 : 0, msaa_count,
         depth_format == SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT ? "d24s8" : "d32s8",
-        a8_supported ? 1 : 0, bc1_supported ? 1 : 0, bc2_supported ? 1 : 0, bc3_supported ? 1 : 0,
+        a8_supported ? 1 : 0, bc1_supported ? 1 : 0, bc2_supported ? 1 : 0, bc3_supported ? 1 : 0, bc7_supported ? 1 : 0,
         simple_water ? "simple" : "modern",
-        freedreno.freedreno_icd_found ? 1 : 0);
+        freedreno.freedreno_icd_found ? 1 : 0,
+        recomp_custom_textures_indexed_count(),
+        recomp_custom_textures_active_tier(),
+        recomp_custom_textures_anisotropy());
 
     // Precompile all missing shaders (skipping already cached SPIR-V) and warm
     // Vulkan pipelines in parallel BEFORE starting gameplay so 60 FPS is never
@@ -7800,6 +8056,7 @@ RecompD3dPresenterError recomp_d3d_presenter_destroy(
 
     auto *p = *presenter;
     p->precompile_stop = true;
+    recomp_custom_textures_shutdown();
     flushSegment(p);
 #ifdef __ANDROID__
     SDL_RemoveEventWatch(androidLifecycleEventWatch, p);

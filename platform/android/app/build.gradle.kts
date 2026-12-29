@@ -2,7 +2,7 @@ plugins {
     id("com.android.application")
 }
 
-val tenshinVersionName = (project.findProperty("tenshinVersionName") as String?) ?: "1.1.2"
+val tenshinVersionName = (project.findProperty("tenshinVersionName") as String?) ?: "1.1.4"
 val tenshinVersionCode = ((project.findProperty("tenshinVersionCode") as String?) ?: "10102").toInt()
 val tenshinSdl3Src = (project.findProperty("tenshinSdl3Src") as String?)
     ?: System.getenv("TENSHIN_SDL3_SRC")

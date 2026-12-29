@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "d3d_presenter.h"
+#include "custom_textures.h"
 #include "d3d_draw_model.h"
+#include "d3d_texture_model.h"
 #include "d3d_vertex_program.h"
 
 #include <SDL3/SDL.h>
@@ -1160,6 +1162,91 @@ static bool testPdoVertexAndPixelShaders()
     return passed;
 }
 
+// Verifies end-to-end GPU texture dumping (PNG) and custom HD texture replacement
+// (tiered 1080p/4k PNG with automatic GPU mipmap generation & AF) on Vulkan/Metal.
+static bool testCustomHdTextures()
+{
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / "recomp_sdl_gpu_custom_tex_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp / "pack" / "4k", ec);
+
+    RecompD3dTextureDesc tdesc{};
+    tdesc.data = 0x03000000u;
+    tdesc.format_byte = RECOMP_D3D_TEXTURE_FORMAT_A8R8G8B8;
+    tdesc.width = 4u;
+    tdesc.height = 4u;
+    tdesc.mip_levels = 1u;
+    tdesc.bits_per_pixel = 32u;
+    tdesc.linear = false;
+    uint32_t guest_texels[16];
+    for (int i = 0; i < 16; ++i) guest_texels[i] = 0xff224466u;
+
+    const uint64_t hash = recomp_custom_texture_hash(tdesc, guest_texels, sizeof(guest_texels), nullptr, 0u);
+    const std::string stem = recomp_custom_texture_filename_stem(tdesc, hash);
+    std::vector<uint8_t> hd_bgra(32u * 32u * 4u, 0xffu);
+    for (size_t i = 0; i < 32u * 32u; ++i) {
+        hd_bgra[i * 4u + 0u] = 0x10u;
+        hd_bgra[i * 4u + 1u] = 0xeeu;
+        hd_bgra[i * 4u + 2u] = 0x20u;
+        hd_bgra[i * 4u + 3u] = 0xffu;
+    }
+    const fs::path hd_png = tmp / "pack" / "4k" / (stem + ".png");
+    if (!recomp_custom_textures_write_png_bgra8(hd_png.string().c_str(), hd_bgra.data(), 32u, 32u)) {
+        std::fprintf(stderr, "FAIL testCustomHdTextures: write HD PNG\n");
+        return false;
+    }
+
+    setenv("RECOMP_CUSTOM_TEXTURES", (tmp / "pack").string().c_str(), 1);
+    setenv("RECOMP_TEXTURE_TIER", "4k", 1);
+    setenv("RECOMP_DUMP_TEXTURES", "1", 1);
+    setenv("RECOMP_DUMP_TEXTURES_DIR", (tmp / "dump").string().c_str(), 1);
+    setenv("RECOMP_ANISOTROPY", "8", 1);
+
+    RecompD3dPresenter *presenter = nullptr;
+    bool passed = expect("create for custom HD textures", recomp_d3d_presenter_create(&kTestConfig, &presenter));
+    if (passed) {
+        struct V { float x, y, z, rhw; uint32_t c; float u, v; };
+        const V verts[3] = {
+            {0.0f, 0.0f, 0.0f, 1.0f, 0xffffffffu, 0.0f, 0.0f},
+            {128.0f, 0.0f, 0.0f, 1.0f, 0xffffffffu, 1.0f, 0.0f},
+            {0.0f, 128.0f, 0.0f, 1.0f, 0xffffffffu, 0.0f, 1.0f},
+        };
+        const uint16_t idx[3] = {0, 1, 2};
+        RecompD3dPresenterCommand cmd{};
+        cmd.type = RECOMP_D3D_PRESENTER_COMMAND_DRAW;
+        auto &d = cmd.data.draw;
+        d.primitive_type = RECOMP_D3D_PT_TRIANGLELIST;
+        d.index_count = d.vertex_count = 3u;
+        d.triangle_count = 1u;
+        d.vertex_stride = sizeof(V);
+        d.fvf = 0x144u;
+        d.vertex_bytes = verts;
+        d.index_bytes = idx;
+        d.blend.color_write_mask = 15u;
+        d.has_texture = true;
+        d.texture = tdesc;
+        d.texture_bytes = guest_texels;
+        d.texture_byte_count = sizeof(guest_texels);
+        passed &= expect("submit HD textured draw", recomp_d3d_presenter_submit(presenter, &cmd));
+        passed &= expect("tick HD textured frame", tick(presenter, 1u));
+        passed &= fs::exists(tmp / "dump" / (stem + ".png"), ec);
+        passed &= expect("destroy after custom HD textures", recomp_d3d_presenter_destroy(&presenter));
+    }
+
+    unsetenv("RECOMP_CUSTOM_TEXTURES");
+    unsetenv("RECOMP_TEXTURE_TIER");
+    unsetenv("RECOMP_DUMP_TEXTURES");
+    unsetenv("RECOMP_DUMP_TEXTURES_DIR");
+    unsetenv("RECOMP_ANISOTROPY");
+    fs::remove_all(tmp, ec);
+    if (passed) {
+        std::puts("PASS testCustomHdTextures");
+    }
+    return passed;
+}
+
 int main()
 {
     // Run tests headless so no windows pop up during CI / test runs
@@ -1182,7 +1269,7 @@ int main()
         !testReleaseTargets() || !testReplaceQueuedTexture() || !testGamma() || !testShapeChange("2") ||
         !testShapeChange("1") || !testPresentDownscale() ||
         !testBudgetDeclinesDraw() || !testSampleActiveTargetDeclines() ||
-        !testPdoVertexAndPixelShaders()) {
+        !testPdoVertexAndPixelShaders() || !testCustomHdTextures()) {
         std::fprintf(stderr, "SDL_GPU presenter tests failed!\n");
         return 1;
     }

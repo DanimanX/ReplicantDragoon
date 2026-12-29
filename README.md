@@ -81,6 +81,7 @@ ReplicantDragoon inherits and extends the full **ProjectTenshin** optimization s
 | **GPU Rendering** | NVIDIA NV2A (Direct3D 8.1, vertex programs, DXT1/3/5, pixel combiners) | **Async Vulkan / Metal / D3D11 render thread** (`d3d_presenter_sdl_gpu.cpp` & `d3d_presenter_d3d11.cpp`), **parallel pre-game shader & pipeline precompiler** (reads user's `disc/shader_all.shp`, skips cached `.ptspv` automatically, warms Vulkan ISA into persistent `VkPipelineCache`), **decoupled `vs_cache`/`fs_cache`**, **recycled `DrawSegment` pool**, **lock-free L1 pipeline & texture caches with inline RT address filter**, **TBDR Clear+Flush merge**, **NEON `index_range`**, **Adreno `D24S8` UBWC/LRZ depth**, and **DXT1/3/5 software fallback** for mobile GPUs. |
 | **Audio & FMV** | NVIDIA MCPX APU + DirectSound 4928 + WMA + CRI Sofdec (`PSGSFD`) | Native **SDL3 Audio** & **XAudio2** output with Xbox ADPCM decoding, 3D distance attenuation, Doppler, HRTF, stereo reverb, and CRI Sofdec video pipeline integration. |
 | **Display** | 480i / 480p (4:3, anamorphic 16:9) | Native **1×–8× internal resolution scaling** (`RECOMP_D3D_SCALE`), hardware **MSAA 2×/4×/8×** (`RECOMP_D3D_MSAA`), true **16:9 / 16:10 / Ultrawide** 3D frustum widening (`RECOMP_D3D_WIDESCREEN`), and `RECOMP_FULLSCREEN=1`. |
+| **Custom Assets & HD Textures** | 64×64–512×512 Xbox DXT1/3/5 & swizzled textures | Cross-platform **Custom HD Texture Pack Engine** (`custom_textures.cpp`) with deterministic 64-bit content hashing, **1080p (2×) / 2K (4×) / 4K (8×)** tiered packs, `.dds` (BC1/BC2/BC3/BC7/BGRA8/RGBA8 + pre-baked mips), `.ptex`, and `.png` (auto GPU mipgen), **8×–16× hardware anisotropic filtering**, live `--dump-textures` exporter, and multi-core offline upscaler (`tools/build_texture_pack.py`). See [docs/custom-textures.md](docs/custom-textures.md). |
 | **Disc Extraction** | Xbox XDVDFS / XISO image | Built-in **pure-Python XDVDFS extractor** in `tools/extract_iso.py` (with automatic XboxDev `extract-xiso` support when installed) — zero external extraction tools needed on Windows, macOS, or Linux. |
 
 ---
@@ -169,6 +170,26 @@ TENSHIN_DISC="/path/to/Panzer Dragoon Orta (USA).xiso.iso" platform/android/buil
 
 See [docs/android.md](docs/android.md) and [docs/nintendo-switch.md](docs/nintendo-switch.md) for installation details.
 
+### Custom Assets & HD Texture Packs (1080p / 2K / 4K)
+
+ReplicantDragoon supports full **1080p (2×)**, **2K (4×)**, and **4K (8×)** custom texture packs across **Windows (D3D11/Vulkan)**, **macOS (Metal)**, **Linux (Vulkan)**, and **Android (Vulkan)** with hardware anisotropic filtering and zero copyrighted assets in Git:
+
+```bash
+# 1. Dump unique game textures as lossless 32-bit RGBA PNGs while playing
+./run_game.sh --dump-textures --dump-textures-dir private/texture-packs/dump
+
+# 2. Generate 1080p, 2K, and 4K HD packs in parallel (DDS with pre-baked mipmaps)
+python3 tools/build_texture_pack.py \
+  --input private/texture-packs/dump \
+  --output private/play-disc/custom_textures \
+  --tiers 1080p,2k,4k --format dds --upscaler hq --jobs 16
+
+# 3. Launch at 1080p, 2K, or 4K (or auto-select from <disc>/custom_textures/)
+./run_game.sh --widescreen 16:9 --scale 4 --texture-tier 4k --anisotropy 16
+```
+
+See [docs/custom-textures.md](docs/custom-textures.md) for the full guide (canonical hashing, DDS/PTEX/PNG formats, direct `TXRB` extraction, Real-ESRGAN integration, and Android setup).
+
 ### Run the Verification Suite (Zero Game Files Needed)
 
 ```bash
@@ -193,6 +214,10 @@ ctest --test-dir build/recomp-runtime --output-on-failure
 | `RECOMP_SKIP_PRECOMPILE` | `0` | Set `1` to bypass the pre-game parallel shader/pipeline precompiler (by default, cached shaders are automatically skipped). |
 | `PROJECTTENSHIN_PIN_PERF` | `1` | Pins guest execution to Prime/Gold/P-cores on hybrid CPUs while leaving GPU/audio workers unpinned. |
 | `RECOMP_FULLSCREEN` | `0` | Set `1` to launch directly in fullscreen mode. |
+| `RECOMP_CUSTOM_TEXTURES` | `<disc>/custom_textures` | Root directory for custom HD texture packs (`1080p/`, `2k/`, `4k/`). |
+| `RECOMP_TEXTURE_TIER` | `auto` | Custom texture pack tier: `auto`, `1080p`, `2k`, `4k`, or `off`. |
+| `RECOMP_ANISOTROPY` | `8` *(when active)* | Hardware anisotropic filtering level (`1`–`16`). |
+| `RECOMP_DUMP_TEXTURES` | `0` | Set `1` to dump unique decoded mip-0 game textures to PNG (`RECOMP_DUMP_TEXTURES_DIR`). |
 | `RECOMP_PERF_COUNTER` | `0` | Set `1` to log per-second FPS, average/worst frame time, and draw calls to `stderr`. |
 
 ---

@@ -613,6 +613,8 @@ std::vector<AnalogPulse> inputAnalogPulses;
         const std::string arg = argv[i];
         const bool wantsValue = arg == "--xbe" || arg == "--expect-stop" ||
             arg == "--stop-at" || arg == "--milestone-log" ||
+            arg == "--texture-pack" || arg == "--texture-tier" ||
+            arg == "--dump-textures-dir" || arg == "--anisotropy" ||
             arg == "--input-start-pulse-at" ||
             arg == "--input-a-pulse-at" || arg == "--input-buttons-at" ||
             arg == "--input-analog-at" || arg == "--input-host-after-poll" ||
@@ -626,8 +628,26 @@ std::vector<AnalogPulse> inputAnalogPulses;
             std::cerr << "recomp runner: " << arg << " needs a value\n";
             return 64;
         }
+        auto setRunnerEnv = [](const char *k, const char *v) {
+#ifdef _WIN32
+            _putenv_s(k, v);
+#else
+            setenv(k, v, 1);
+#endif
+        };
         if (arg == "--xbe") {
             xbePath = argv[++i];
+        } else if (arg == "--texture-pack") {
+            setRunnerEnv("RECOMP_CUSTOM_TEXTURES", argv[++i]);
+        } else if (arg == "--texture-tier") {
+            setRunnerEnv("RECOMP_TEXTURE_TIER", argv[++i]);
+        } else if (arg == "--dump-textures") {
+            setRunnerEnv("RECOMP_DUMP_TEXTURES", "1");
+        } else if (arg == "--dump-textures-dir") {
+            setRunnerEnv("RECOMP_DUMP_TEXTURES", "1");
+            setRunnerEnv("RECOMP_DUMP_TEXTURES_DIR", argv[++i]);
+        } else if (arg == "--anisotropy") {
+            setRunnerEnv("RECOMP_ANISOTROPY", argv[++i]);
         } else if (arg == "--vsync") {
             vsyncPresent = true;
         } else if (arg == "--expect-stop") {
@@ -837,6 +857,8 @@ std::vector<AnalogPulse> inputAnalogPulses;
                          " [--expect-stop <id>] [--stop-at <id>]"
                          " [--milestone-log <path>]"
                          " [--vsync]"
+                         " [--texture-pack <dir>] [--texture-tier <auto|off|1080p|2k|4k>]"
+                         " [--dump-textures] [--dump-textures-dir <dir>] [--anisotropy <1..16>]"
                          " [--input-host-after-poll <poll>]"
                          " [--input-wait-after-poll <poll> --input-resume-file <path>]"
                          " [--input-paused-analog-file <path>]"

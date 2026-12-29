@@ -1018,15 +1018,18 @@ if(RECOMP_PROGRAM_DIR OR RECOMP_X86_JIT)
     endfunction()
     if(WIN32)
         recomp_add_program_runner(recomp_program_runner
-            d3d_presenter_d3d11.cpp d3d_presenter_thread.cpp overlay_d3d11.cpp)
-        target_link_libraries(recomp_program_runner PRIVATE d3d11 d3dcompiler dxgi)
+            d3d_presenter_d3d11.cpp d3d_presenter_thread.cpp overlay_d3d11.cpp custom_textures.cpp)
+        target_link_libraries(recomp_program_runner PRIVATE d3d11 d3dcompiler dxgi windowscodecs)
+        target_compile_definitions(recomp_program_runner PRIVATE RECOMP_CUSTOM_TEXTURES_SDL3=1)
         # The launcher's Renderer setting starts this one instead.
         recomp_add_program_runner(recomp_program_runner_vulkan
-            d3d_presenter_sdl_gpu.cpp overlay_sdl_gpu.cpp)
+            d3d_presenter_sdl_gpu.cpp overlay_sdl_gpu.cpp custom_textures.cpp)
+        target_compile_definitions(recomp_program_runner_vulkan PRIVATE RECOMP_CUSTOM_TEXTURES_SDL3=1)
         recomp_use_shaderc(recomp_program_runner_vulkan)
     elseif(NOT ANDROID AND NOT CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
         recomp_add_program_runner(recomp_program_runner
-            d3d_presenter_sdl_gpu.cpp overlay_sdl_gpu.cpp)
+            d3d_presenter_sdl_gpu.cpp overlay_sdl_gpu.cpp custom_textures.cpp)
+        target_compile_definitions(recomp_program_runner PRIVATE RECOMP_CUSTOM_TEXTURES_SDL3=1)
     endif()
 
     # Settings launcher for launcher.sh. SteamOS has no compiler, so it is built
@@ -1047,11 +1050,13 @@ if(ANDROID)
         overlay_imgui_panel.cpp
         d3d_vertex_program.cpp
         audio_output_sdl.cpp
+        custom_textures.cpp
         d3d_draw_model.c
         d3d_texture_model.c
         overlay_text.c
         screenshot.c
         input_keyboard_win32.c)
+    target_compile_definitions(recomp_android_vulkan PRIVATE RECOMP_CUSTOM_TEXTURES_SDL3=1)
     target_include_directories(recomp_android_vulkan PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
         "${CMAKE_CURRENT_SOURCE_DIR}/../platform/linux")
@@ -1067,10 +1072,12 @@ if(ANDROID)
             ../platform/android/touch_pad.cpp
             xiso_extract.cpp
             d3d_presenter_sdl_gpu.cpp
-            overlay_sdl_gpu.cpp)
+            overlay_sdl_gpu.cpp
+            custom_textures.cpp)
         target_compile_definitions(tenshin_android PRIVATE
             TENSHIN_ANDROID_HAS_RUNNER=1
             RECOMP_ANDROID_TOUCH_OVERLAY=1
+            RECOMP_CUSTOM_TEXTURES_SDL3=1
             $<$<BOOL:${RECOMP_PROGRAM_DIR}>:TENSHIN_ANDROID_HAS_AOT=1>
             $<$<BOOL:${RECOMP_X86_JIT}>:TENSHIN_ANDROID_HAS_JIT=1>
             TENSHIN_VERSION="${RECOMP_APP_VERSION}")
@@ -1172,6 +1179,7 @@ else()
 if(WIN32)
     add_executable(recomp_d3d_presenter_d3d11_test
         d3d_presenter_d3d11_test.cpp
+        custom_textures.cpp
         input_keyboard_win32.c
         d3d_vblank.cpp
         xapi_clock.cpp
@@ -1183,12 +1191,13 @@ if(WIN32)
         overlay_text.c
         screenshot.c)
     target_link_libraries(recomp_d3d_presenter_d3d11_test PRIVATE
-        d3d11 d3dcompiler dxgi user32 shell32 ole32 uuid recomp_imgui)
+        d3d11 d3dcompiler dxgi user32 shell32 ole32 uuid windowscodecs recomp_imgui)
     add_executable(recomp_d3d_presenter_thread_test
         d3d_presenter_thread_test.cpp
         d3d_presenter_thread.cpp
         d3d_presenter_capture.cpp
         d3d_presenter_d3d11.cpp
+        custom_textures.cpp
         input_keyboard_win32.c
         d3d_vblank.cpp
         xapi_clock.cpp
@@ -1200,7 +1209,7 @@ if(WIN32)
         overlay_text.c
         screenshot.c)
     target_link_libraries(recomp_d3d_presenter_thread_test PRIVATE
-        d3d11 d3dcompiler dxgi user32 shell32 ole32 uuid recomp_imgui)
+        d3d11 d3dcompiler dxgi user32 shell32 ole32 uuid windowscodecs recomp_imgui)
     add_executable(recomp_audio_output_xaudio2_test audio_output_xaudio2_test.cpp)
     add_executable(recomp_audio_capture_xapo_test audio_capture_xapo_test.cpp)
     target_link_libraries(recomp_audio_capture_xapo_test PRIVATE ole32)
@@ -1211,6 +1220,7 @@ endif()
 add_executable(recomp_d3d_presenter_sdl_gpu_test
     d3d_presenter_sdl_gpu.cpp
     d3d_presenter_sdl_gpu_test.cpp
+    custom_textures.cpp
     input_keyboard_win32.c
     d3d_vertex_program.cpp
     d3d_draw_model.c
@@ -1219,12 +1229,26 @@ add_executable(recomp_d3d_presenter_sdl_gpu_test
     overlay_imgui_panel.cpp
     overlay_text.c
     screenshot.c)
+target_compile_definitions(recomp_d3d_presenter_sdl_gpu_test PRIVATE RECOMP_CUSTOM_TEXTURES_SDL3=1)
 recomp_use_sdl3(recomp_d3d_presenter_sdl_gpu_test)
 target_link_libraries(recomp_d3d_presenter_sdl_gpu_test PRIVATE recomp_imgui)
 if(WIN32)
     recomp_use_shaderc(recomp_d3d_presenter_sdl_gpu_test)
     target_link_libraries(recomp_d3d_presenter_sdl_gpu_test PRIVATE shell32 ole32 uuid)
 endif()
+
+add_executable(recomp_custom_textures_test
+    custom_textures.cpp
+    custom_textures_test.cpp
+    d3d_texture_model.c)
+if(WIN32 OR SDL3_FOUND)
+    target_compile_definitions(recomp_custom_textures_test PRIVATE RECOMP_CUSTOM_TEXTURES_SDL3=1)
+    recomp_use_sdl3(recomp_custom_textures_test)
+endif()
+if(WIN32)
+    target_link_libraries(recomp_custom_textures_test PRIVATE ole32 windowscodecs)
+endif()
+add_test(NAME recomp-runtime-custom-textures COMMAND recomp_custom_textures_test)
 if(NOT WIN32)
     add_executable(recomp_audio_output_sdl_test audio_output_sdl.cpp audio_output_sdl_test.cpp)
     recomp_use_sdl3(recomp_audio_output_sdl_test)

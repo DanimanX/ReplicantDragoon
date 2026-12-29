@@ -1,5 +1,7 @@
 #include "d3d_presenter_d3d11_backend.h"
+#include "custom_textures.h"
 #include "d3d_draw_model.h"
+#include "d3d_dxt_decode.h"
 #include "d3d_vblank.h"
 #include "d3d_vertex_program.h"
 #include "input_keyboard_win32.h"
@@ -651,6 +653,7 @@ constexpr uint32_t kPaletteBytes = 256u * 4u;
 
 struct TextureEntry {
     bool used;
+    bool is_custom;
     uint32_t data;
     uint32_t format_byte;
     uint32_t width;
@@ -3473,7 +3476,10 @@ ID3D11SamplerState *lookupDrawSampler(
     if (sampler == nullptr) {
         D3D11_SAMPLER_DESC desc{};
         presenter->draw_sampler->GetDesc(&desc);
-        desc.Filter = point ? D3D11_FILTER_MIN_MAG_MIP_POINT : D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        const float aniso = (!point && !no_mip) ? recomp_custom_textures_anisotropy() : 1.0f;
+        desc.Filter = point ? D3D11_FILTER_MIN_MAG_MIP_POINT
+                            : (aniso > 1.0f ? D3D11_FILTER_ANISOTROPIC : D3D11_FILTER_MIN_MAG_MIP_LINEAR);
+        desc.MaxAnisotropy = aniso > 1.0f ? static_cast<UINT>(aniso) : 1u;
         desc.AddressU = u;
         desc.AddressV = v;
         desc.MaxLOD = no_mip ? 0.0f : D3D11_FLOAT32_MAX;
@@ -3587,6 +3593,16 @@ ID3D11ShaderResourceView *lookupTexture(
                 break;
             }
             if (linear_tex) {
+                if (entry.is_custom) {
+                    const uint64_t lfp = textureFingerprint(draw.texture_bytes, draw.texture_byte_count);
+                    if (entry.fingerprint != lfp) {
+                        unindexTexture(presenter, it->second);
+                        releaseCom(entry.view);
+                        entry.used = false;
+                        break;
+                    }
+                    return entry.view;
+                }
                 ID3D11Resource *resource = nullptr;
                 entry.view->GetResource(&resource);
                 if (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_LIN_A8R8G8B8) {
@@ -3603,6 +3619,139 @@ ID3D11ShaderResourceView *lookupTexture(
             return entry.view;
         }
     }
+    // Custom HD texture dump & replacement (cache-miss path only)
+    ID3D11ShaderResourceView *view = nullptr;
+    bool uploaded_custom = false;
+    const bool custom_active = recomp_custom_textures_active();
+    const bool dump_enabled = recomp_custom_textures_dump_enabled();
+    if ((custom_active || dump_enabled) && draw.texture_bytes != nullptr && draw.texture_byte_count > 0u) {
+        const uint64_t content_hash = recomp_custom_texture_hash(
+            desc, draw.texture_bytes, draw.texture_byte_count,
+            palettized ? padded_palette : nullptr, palettized ? kPaletteBytes : 0u);
+        if (dump_enabled && content_hash != 0u) {
+            const size_t texels = static_cast<size_t>(desc.width) * desc.height;
+            std::vector<uint8_t> bgra(texels * 4u);
+            bool ok_dump = false;
+            const auto *src = static_cast<const uint8_t *>(draw.texture_bytes);
+            if (compressed) {
+                const uint32_t bsz = desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1 ? 8u : 16u;
+                const size_t need = static_cast<size_t>((desc.width + 3u) / 4u) * ((desc.height + 3u) / 4u) * bsz;
+                if (need <= draw.texture_byte_count) {
+                    decodeDxtMipToBgra8(desc.format_byte, src, bgra.data(), desc.width, desc.height);
+                    ok_dump = true;
+                }
+            } else if (linear_tex) {
+                unpackLinearTextureToBgra8(desc, src, bgra.data());
+                ok_dump = true;
+            } else if (palettized && texels <= draw.texture_byte_count) {
+                std::vector<uint8_t> idx(texels);
+                if (recomp_d3d_texture_unswizzle(src, idx.data(), desc.width, desc.height, 1u)) {
+                    for (size_t i = 0u; i < texels; ++i) {
+                        std::memcpy(bgra.data() + i * 4u, padded_palette + idx[i] * 4u, 4u);
+                    }
+                    ok_dump = true;
+                }
+            } else if (!desc.linear && isSwizzledTextureFormat(desc.format_byte)) {
+                const uint32_t tb = desc.bits_per_pixel / 8u;
+                if (tb > 0u && texels * tb <= draw.texture_byte_count) {
+                    if (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_A8R8G8B8) {
+                        ok_dump = recomp_d3d_texture_unswizzle(src, bgra.data(), desc.width, desc.height, 4u);
+                    } else {
+                        std::vector<uint8_t> raw(texels * tb);
+                        if (recomp_d3d_texture_unswizzle(src, raw.data(), desc.width, desc.height, tb)) {
+                            if (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_A8) {
+                                for (size_t i = 0u; i < texels; ++i) {
+                                    bgra[i * 4u + 0u] = 0xffu;
+                                    bgra[i * 4u + 1u] = 0xffu;
+                                    bgra[i * 4u + 2u] = 0xffu;
+                                    bgra[i * 4u + 3u] = raw[i];
+                                }
+                            } else {
+                                convertRowMajorToBgra8(desc.format_byte, raw.data(),
+                                                       static_cast<uint32_t>(texels), bgra.data());
+                            }
+                            ok_dump = true;
+                        }
+                    }
+                }
+            }
+            if (ok_dump) {
+                recomp_custom_textures_dump_bgra8(desc, content_hash, bgra.data(), desc.width, desc.height);
+            }
+        }
+        RecompCustomTextureImage hd;
+        if (custom_active && content_hash != 0u && recomp_custom_textures_load(content_hash, hd) &&
+            hd.width > 0u && hd.height > 0u && !hd.pixels.empty() &&
+            hd.width <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
+            hd.height <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+            DXGI_FORMAT hd_fmt = DXGI_FORMAT_UNKNOWN;
+            uint32_t hd_block = 0u;
+            switch (hd.format) {
+            case RecompCustomTextureFormat::BGRA8: hd_fmt = DXGI_FORMAT_B8G8R8A8_UNORM; break;
+            case RecompCustomTextureFormat::RGBA8: hd_fmt = DXGI_FORMAT_R8G8B8A8_UNORM; break;
+            case RecompCustomTextureFormat::BC1:   hd_fmt = DXGI_FORMAT_BC1_UNORM; hd_block = 8u; break;
+            case RecompCustomTextureFormat::BC2:   hd_fmt = DXGI_FORMAT_BC2_UNORM; hd_block = 16u; break;
+            case RecompCustomTextureFormat::BC3:   hd_fmt = DXGI_FORMAT_BC3_UNORM; hd_block = 16u; break;
+            case RecompCustomTextureFormat::BC7:   hd_fmt = DXGI_FORMAT_BC7_UNORM; hd_block = 16u; break;
+            }
+            if (hd_fmt != DXGI_FORMAT_UNKNOWN) {
+                ID3D11Texture2D *hd_tex = nullptr;
+                if (hd_block == 0u && hd.mip_levels == 1u && (hd.width > 1u || hd.height > 1u)) {
+                    D3D11_TEXTURE2D_DESC td{};
+                    td.Width = hd.width;
+                    td.Height = hd.height;
+                    td.MipLevels = 0u;
+                    td.ArraySize = 1u;
+                    td.Format = hd_fmt;
+                    td.SampleDesc.Count = 1u;
+                    td.Usage = D3D11_USAGE_DEFAULT;
+                    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+                    td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+                    if (SUCCEEDED(presenter->device->CreateTexture2D(&td, nullptr, &hd_tex))) {
+                        presenter->context->UpdateSubresource(hd_tex, 0u, nullptr, hd.pixels.data(), hd.width * 4u, 0u);
+                        if (SUCCEEDED(presenter->device->CreateShaderResourceView(hd_tex, nullptr, &view))) {
+                            presenter->context->GenerateMips(view);
+                            uploaded_custom = true;
+                        }
+                        releaseCom(hd_tex);
+                    }
+                } else {
+                    D3D11_TEXTURE2D_DESC td{};
+                    td.Width = hd.width;
+                    td.Height = hd.height;
+                    td.MipLevels = hd.mip_levels;
+                    td.ArraySize = 1u;
+                    td.Format = hd_fmt;
+                    td.SampleDesc.Count = 1u;
+                    td.Usage = D3D11_USAGE_IMMUTABLE;
+                    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    std::vector<D3D11_SUBRESOURCE_DATA> subs(hd.mip_levels);
+                    uint32_t cw = hd.width, ch = hd.height;
+                    size_t off = 0u;
+                    for (uint32_t lvl = 0u; lvl < hd.mip_levels; ++lvl) {
+                        subs[lvl].pSysMem = hd.pixels.data() + off;
+                        if (hd_block > 0u) {
+                            subs[lvl].SysMemPitch = ((cw + 3u) / 4u) * hd_block;
+                            off += static_cast<size_t>(subs[lvl].SysMemPitch) * ((ch + 3u) / 4u);
+                        } else {
+                            subs[lvl].SysMemPitch = cw * 4u;
+                            off += static_cast<size_t>(cw) * ch * 4u;
+                        }
+                        cw = cw > 1u ? cw / 2u : 1u;
+                        ch = ch > 1u ? ch / 2u : 1u;
+                    }
+                    if (SUCCEEDED(presenter->device->CreateTexture2D(&td, subs.data(), &hd_tex))) {
+                        if (SUCCEEDED(presenter->device->CreateShaderResourceView(hd_tex, nullptr, &view))) {
+                            uploaded_custom = true;
+                        }
+                        releaseCom(hd_tex);
+                    }
+                }
+            }
+        }
+    }
+
+    if (!uploaded_custom) {
     const DXGI_FORMAT format = linear_tex
         ? DXGI_FORMAT_B8G8R8A8_UNORM : hostTextureFormat(desc.format_byte);
     if (format == DXGI_FORMAT_UNKNOWN || draw.texture_bytes == nullptr ||
@@ -3713,13 +3862,13 @@ ID3D11ShaderResourceView *lookupTexture(
         return nullptr;
     }
 
-    ID3D11ShaderResourceView *view = nullptr;
     const HRESULT view_result =
         presenter->device->CreateShaderResourceView(texture, nullptr, &view);
     releaseCom(texture);
     if (FAILED(view_result)) {
         return nullptr;
     }
+    } // !uploaded_custom
 
     // ponytail: FIFO eviction; track recent use if upload churn is costly.
     const uint32_t slot = presenter->next_texture_slot;
@@ -3732,13 +3881,14 @@ ID3D11ShaderResourceView *lookupTexture(
         ++presenter->texture_count;
     }
     entry.used = true;
+    entry.is_custom = uploaded_custom;
     entry.data = desc.data;
     entry.format_byte = desc.format_byte;
     entry.width = desc.width;
     entry.height = desc.height;
     entry.mip_levels = levels;
     if (palettized) std::memcpy(entry.palette, padded_palette, kPaletteBytes);
-    entry.fingerprint = fingerprint;
+    entry.fingerprint = linear_tex ? textureFingerprint(draw.texture_bytes, draw.texture_byte_count) : fingerprint;
     entry.view = view;
     try {
         presenter->texture_index.emplace(desc.data, slot);
@@ -5304,6 +5454,7 @@ RecompD3dPresenterError d3d11_backend_create(
         delete created;
         return RECOMP_D3D_PRESENTER_HOST_FAILURE;
     }
+    recomp_custom_textures_init(created->scale);
     try {
         created->precompile = std::thread(precompileDrawShaders, &created->precompile_stop);
     } catch (const std::system_error &) {
@@ -5426,6 +5577,7 @@ RecompD3dPresenterError d3d11_backend_destroy(
     active_presenter = nullptr;
     *presenter = nullptr;
     destroyed->precompile_stop = true;
+    recomp_custom_textures_shutdown();
     if (destroyed->precompile.joinable()) destroyed->precompile.join();
     /* Destroy runs as the process exits (window close, console break). Releasing
        the device there never returned on AMD's D3D11 driver (Radeon 8060S), and

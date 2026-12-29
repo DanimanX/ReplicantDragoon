@@ -11,7 +11,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-VERSION="${TENSHIN_VERSION:-1.1.2}"
+VERSION="${TENSHIN_VERSION:-1.1.4}"
 VERSION="${VERSION#v}"
 VCODE="$(echo "$VERSION" | awk -F. '{printf "%d", $1*10000 + $2*100 + $3}')"
 [ "$VCODE" -gt 0 ] || VCODE=10101

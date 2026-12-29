@@ -45,7 +45,7 @@ extern "C" int recomp_runtime_test_entry(int argc, char **argv);
 #endif
 
 #ifndef TENSHIN_VERSION
-#define TENSHIN_VERSION "1.1.2"
+#define TENSHIN_VERSION "1.1.4"
 #endif
 
 namespace {
@@ -78,6 +78,7 @@ struct AndroidSettings {
     int volume = 100;          // 0, 25, 50, 75, 100
     std::string screen = "16:9";
     std::string depth = "auto"; // auto, d24s8, d32s8
+    std::string texture_tier = "auto"; // auto, 1080p, 2k, 4k, off
     bool simple_water = true;
     bool touch_pad = true;
     bool pin_perf = true;
@@ -282,6 +283,7 @@ AndroidSettings loadSettings(const std::string &path) {
     if (jsonReadValue(text, "volume", v)) s.volume = std::clamp(std::atoi(v.c_str()), 0, 100);
     if (jsonReadValue(text, "screen", v) && v.size() >= 2 && v.front() == '"') s.screen = v.substr(1, v.size() - 2);
     if (jsonReadValue(text, "depth", v) && v.size() >= 2 && v.front() == '"') s.depth = v.substr(1, v.size() - 2);
+    if (jsonReadValue(text, "texture_tier", v) && v.size() >= 2 && v.front() == '"') s.texture_tier = v.substr(1, v.size() - 2);
     if (jsonReadValue(text, "simple_water", v)) s.simple_water = (v == "true");
     if (jsonReadValue(text, "touch_pad", v)) s.touch_pad = (v != "false");
     if (jsonReadValue(text, "pin_perf", v)) s.pin_perf = (v != "false");
@@ -297,6 +299,7 @@ void saveSettings(const std::string &path, const AndroidSettings &s) {
         << "  \"volume\": " << s.volume << ",\n"
         << "  \"screen\": \"" << s.screen << "\",\n"
         << "  \"depth\": \"" << s.depth << "\",\n"
+        << "  \"texture_tier\": \"" << s.texture_tier << "\",\n"
         << "  \"simple_water\": " << (s.simple_water ? "true" : "false") << ",\n"
         << "  \"touch_pad\": " << (s.touch_pad ? "true" : "false") << ",\n"
         << "  \"pin_perf\": " << (s.pin_perf ? "true" : "false") << "\n"
@@ -311,6 +314,7 @@ void applyRuntimeEnv(const AndroidSettings &s, const std::string &spirv_dir, con
     setenv("RECOMP_D3D_MSAA", std::to_string(s.msaa).c_str(), 1);
     setenv("RECOMP_D3D_WIDESCREEN", s.screen.c_str(), 1);
     setenv("RECOMP_VK_DEPTH_FORMAT", s.depth.c_str(), 1);
+    setenv("RECOMP_TEXTURE_TIER", s.texture_tier.c_str(), 1);
     setenv("RECOMP_VK_SIMPLE_WATER", s.simple_water ? "1" : "0", 1);
     setenv("RECOMP_AUDIO_VOLUME", std::to_string(s.volume).c_str(), 1);
     setenv("PROJECTTENSHIN_PIN_PERF", s.pin_perf ? "1" : "0", 1);
@@ -593,6 +597,7 @@ int main(int argc, char **argv) {
 
     const char *screen_opts[] = {"4:3", "16:9", "16:10", "ULTRAWIDE"};
     const char *depth_opts[] = {"auto", "d24s8", "d32s8"};
+    const char *tier_opts[] = {"auto", "1080p", "2k", "4k", "off"};
     const int msaa_opts[] = {1, 2, 4};
 
     auto cycleSetting = [&](int row, int delta) {
@@ -611,10 +616,15 @@ int main(int argc, char **argv) {
             for (int i = 0; i < 3; ++i) if (settings.depth == depth_opts[i]) idx = i;
             idx = std::clamp(idx + delta, 0, 2);
             settings.depth = depth_opts[idx];
-        } else if (row == 4) settings.simple_water = !settings.simple_water;
-        else if (row == 5) settings.volume = std::clamp(settings.volume + delta * 25, 0, 100);
-        else if (row == 6) settings.touch_pad = !settings.touch_pad;
-        else if (row == 7) settings.pin_perf = !settings.pin_perf;
+        } else if (row == 4) {
+            int idx = 0;
+            for (int i = 0; i < 5; ++i) if (settings.texture_tier == tier_opts[i]) idx = i;
+            idx = std::clamp(idx + delta, 0, 4);
+            settings.texture_tier = tier_opts[idx];
+        } else if (row == 5) settings.simple_water = !settings.simple_water;
+        else if (row == 6) settings.volume = std::clamp(settings.volume + delta * 25, 0, 100);
+        else if (row == 7) settings.touch_pad = !settings.touch_pad;
+        else if (row == 8) settings.pin_perf = !settings.pin_perf;
         saveSettings(settings_path, settings);
         applyRuntimeEnv(settings, spirv_dir, tmp_dir);
     };
@@ -683,9 +693,9 @@ int main(int argc, char **argv) {
                     disc_status = "Opening Android folder picker...";
                     startPickDiscFolderAsyncJni();
                 } else if (tab == TAB_SETTINGS && cx >= 24.0f && cx <= kCanvasW - 24.0f &&
-                           cy >= 76.0f && cy < 76.0f + 8 * 28.0f) {
-                    int row = static_cast<int>((cy - 76.0f) / 28.0f);
-                    sel_row = std::clamp(row, 0, 7);
+                           cy >= 74.0f && cy < 74.0f + 9 * 25.0f) {
+                    int row = static_cast<int>((cy - 74.0f) / 25.0f);
+                    sel_row = std::clamp(row, 0, 8);
                     cycleSetting(sel_row, cx >= kCanvasW * 0.62f ? 1 : -1);
                 }
             } else if (e.type == SDL_EVENT_KEY_DOWN && !app_paused) {
@@ -696,7 +706,7 @@ int main(int argc, char **argv) {
                 } else if (k == SDLK_Q) { tab = (tab + TAB_COUNT - 1) % TAB_COUNT; sel_row = 0; }
                 else if (k == SDLK_E) { tab = (tab + 1) % TAB_COUNT; sel_row = 0; }
                 else if (k == SDLK_UP) sel_row = std::max(0, sel_row - 1);
-                else if (k == SDLK_DOWN) sel_row = std::min(7, sel_row + 1);
+                else if (k == SDLK_DOWN) sel_row = std::min(8, sel_row + 1);
                 else if (k == SDLK_LEFT && tab == TAB_SETTINGS) cycleSetting(sel_row, -1);
                 else if (k == SDLK_RIGHT && tab == TAB_SETTINGS) cycleSetting(sel_row, 1);
                 else if (k == SDLK_RETURN) {
@@ -711,7 +721,7 @@ int main(int argc, char **argv) {
                 if (b == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) { tab = (tab + TAB_COUNT - 1) % TAB_COUNT; sel_row = 0; }
                 else if (b == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) { tab = (tab + 1) % TAB_COUNT; sel_row = 0; }
                 else if (b == SDL_GAMEPAD_BUTTON_DPAD_UP) sel_row = std::max(0, sel_row - 1);
-                else if (b == SDL_GAMEPAD_BUTTON_DPAD_DOWN) sel_row = std::min(7, sel_row + 1);
+                else if (b == SDL_GAMEPAD_BUTTON_DPAD_DOWN) sel_row = std::min(8, sel_row + 1);
                 else if (b == SDL_GAMEPAD_BUTTON_DPAD_LEFT && tab == TAB_SETTINGS) cycleSetting(sel_row, -1);
                 else if (b == SDL_GAMEPAD_BUTTON_DPAD_RIGHT && tab == TAB_SETTINGS) cycleSetting(sel_row, 1);
                 else if (b == SDL_GAMEPAD_BUTTON_SOUTH) {
@@ -831,27 +841,29 @@ int main(int argc, char **argv) {
             }
         } else if (tab == TAB_SETTINGS) {
             fillRect(ren, {16, 68, kCanvasW - 32, 268}, kBar, 215);
-            const char *labels[8] = {
+            const char *labels[9] = {
                 "INTERNAL SCALE", "HARDWARE MSAA", "ASPECT RATIO", "ADRENO DEPTH FORMAT",
-                "SIMPLE WATER (ADRENO 6XX)", "MASTER VOLUME", "ON-SCREEN TOUCH PAD", "PIN PRIME/GOLD CORES"
+                "HD TEXTURE PACK TIER", "SIMPLE WATER (ADRENO 6XX)", "MASTER VOLUME",
+                "ON-SCREEN TOUCH PAD", "PIN PRIME/GOLD CORES"
             };
-            std::string vals[8] = {
+            std::string vals[9] = {
                 std::to_string(settings.scale) + "X (" + std::to_string(settings.scale * 480) + "P)",
                 settings.msaa == 1 ? "OFF" : (std::to_string(settings.msaa) + "X"),
                 settings.screen,
                 settings.depth,
+                settings.texture_tier,
                 settings.simple_water ? "ON" : "OFF",
                 settings.volume == 0 ? "MUTE" : (std::to_string(settings.volume) + "%"),
                 settings.touch_pad ? "ON" : "OFF",
                 settings.pin_perf ? "ON" : "OFF"
             };
-            for (int i = 0; i < 8; ++i) {
-                const float y = 76.0f + i * 28.0f;
-                if (i == sel_row) fillRect(ren, {24, y, kCanvasW - 48, 24}, kGold, 55);
-                drawText(ren, 34, y + 8, labels[i], i == sel_row ? kWhite : kMuted);
-                drawText(ren, kCanvasW - 210, y + 8, "< " + vals[i] + " >", i == sel_row ? kGold : kWhite);
+            for (int i = 0; i < 9; ++i) {
+                const float y = 74.0f + i * 25.0f;
+                if (i == sel_row) fillRect(ren, {24, y, kCanvasW - 48, 22}, kGold, 55);
+                drawText(ren, 34, y + 7, labels[i], i == sel_row ? kWhite : kMuted);
+                drawText(ren, kCanvasW - 210, y + 7, "< " + vals[i] + " >", i == sel_row ? kGold : kWhite);
             }
-            drawText(ren, 28, 312, "Saved to: " + settings_path.substr(0, 66), kMuted);
+            drawText(ren, 28, 314, "Saved to: " + settings_path.substr(0, 66), kMuted);
         } else if (tab == TAB_TOUCH) {
             // Render live touch pad in native screen pixel coordinates
             SDL_SetRenderLogicalPresentation(ren, win_w, win_h, SDL_LOGICAL_PRESENTATION_DISABLED);
