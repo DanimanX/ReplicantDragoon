@@ -30,27 +30,15 @@ Built on the `xboxrecomp` static x86→C lifter and the **ProjectTenshin** nativ
 ---
 
 <div align="center">
-  <img src="assets/dragoon_gameplay_ep1.gif" alt="ReplicantDragoon — Real-time 16:9 HD Vulkan in-game capture of Panzer Dragoon Orta Episode 1 aerial combat at locked 60 FPS" width="640" />
+  <img src="assets/dragoon_hd1080p_combat.gif" alt="ReplicantDragoon — Real-time 16:9 Vulkan in-game capture of Panzer Dragoon Orta Episode 1 aerial combat with the 1080p HD Texture Pack and 16x Anisotropic Filtering at locked 60 FPS" width="640" />
 
-  <sub><strong>In-game capture (Episode 1 — Aerial Night Combat)</strong> running natively via <strong>SDL3 GPU Vulkan</strong> at <code>scale=2</code> (1707×960, 16:9 widescreen) and <strong>locked 60 FPS</strong> — full NV2A vertex/pixel shaders, rain, fire, imperial gunships, lock-on laser, HUD, and zero mid-game shader stalls.</sub>
-
-  <br/><br/>
-
-  <img src="assets/dragoon_gameplay_canyon.gif" alt="ReplicantDragoon — Real-time 16:9 HD Vulkan in-game capture of Panzer Dragoon Orta Episode 1 canyon flight and 360-degree camera" width="640" />
-
-  <sub><strong>In-game capture (Episode 1 — Canyon Flight &amp; 360° Camera)</strong> running natively at <strong>locked 60 FPS</strong> — full 3D environment textures, multi-stage fixed-function combiners, skinned dragon animations, and particle effects.</sub>
+  <sub><strong>In-game capture (Episode 1 — Aerial Combat with 1080p HD Texture Pack)</strong> running natively via <strong>SDL3 GPU Vulkan</strong> at <code>--texture-tier 1080p --anisotropy 16</code> (16:9 widescreen, <strong>locked 60 FPS</strong>) — 99 custom DDS textures with pre-baked mipmaps, full NV2A shaders, HUD, lock-on reticle, and zero mid-game shader stalls.</sub>
 
   <br/><br/>
 
-  <img src="assets/dragoon_title.gif" alt="ReplicantDragoon — Real-time Apple Silicon Metal capture of Panzer Dragoon Orta animated Title Screen at 60 FPS" width="640" />
+  <img src="assets/dragoon_hd1080p_canyon.gif" alt="ReplicantDragoon — Real-time 16:9 Vulkan close-up capture of Panzer Dragoon Orta Episode 1 canyon battle and dragons with the 1080p HD Texture Pack" width="640" />
 
-  <sub><strong>Real-time capture</strong> from <code>recomp_program_runner</code> running natively on <strong>macOS Apple Silicon (ARM64 Metal)</strong> at 60 FPS — animated Title Screen reveal with rotating cyan sigil, particle sparkles, Orta fade-in, and zero declined draws.</sub>
-
-  <br/><br/>
-
-  <img src="assets/dragoon_menu.gif" alt="ReplicantDragoon — Real-time Apple Silicon Metal capture of Panzer Dragoon Orta Title Screen to Main Menu and Difficulty Select" width="640" />
-
-  <sub><strong>Real-time capture</strong> on Apple Silicon Metal — Title Screen → Press START → Main Menu (<code>NEW GAME / CONTINUE / PANDORA'S BOX / TUTORIAL / OPTIONS</code>) → Difficulty Select (<code>EASY / NORMAL / HARD</code>) with native CoreAudio SFX.</sub>
+  <sub><strong>In-game capture (Episode 1 — Canyon Battle &amp; Dragon Close-Up with 1080p HD Texture Pack)</strong> running natively at <strong>locked 60 FPS</strong> — crisp upscaled dragon armor/wings, canyon rock walls, imperial gunships, plasma fire, and 16× hardware anisotropic filtering.</sub>
 </div>
 
 ---

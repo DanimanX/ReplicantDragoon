@@ -1,7 +1,7 @@
 # ReplicantDragoon — Nintendo Switch (.nro, devkitA64 + Turbo Switch Vulkan)
 
 <p align="center">
-  <img src="../assets/dragoon_gameplay_canyon.gif" alt="ReplicantDragoon — Panzer Dragoon Orta Episode 1 canyon gameplay" width="576" />
+  <img src="../assets/dragoon_hd1080p_canyon.gif" alt="ReplicantDragoon — Panzer Dragoon Orta Episode 1 canyon gameplay with 1080p HD Texture Pack" width="576" />
 </p>
 
 This guide covers the **Nintendo Switch (`.nro`)** port of **ReplicantDragoon**,

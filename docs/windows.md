@@ -1,7 +1,7 @@
 # Windows x64 Guide (D3D11 + Vulkan)
 
 <p align="center">
-  <img src="../assets/dragoon_gameplay_ep1.gif" alt="ReplicantDragoon — Panzer Dragoon Orta Episode 1 gameplay" width="576" />
+  <img src="../assets/dragoon_hd1080p_combat.gif" alt="ReplicantDragoon — Panzer Dragoon Orta Episode 1 gameplay with 1080p HD Texture Pack" width="576" />
 </p>
 
 ReplicantDragoon targets **Windows 10 / 11 x64** as a first-class native platform with two selectable hardware rendering backends:

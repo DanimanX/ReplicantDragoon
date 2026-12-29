@@ -1,5 +1,9 @@
 # Custom Assets & HD Texture Packs (1080p / 2K / 4K)
 
+<p align="center">
+  <img src="../assets/dragoon_hd1080p_combat.gif" alt="ReplicantDragoon — Panzer Dragoon Orta Episode 1 aerial combat running with the 1080p HD Texture Pack at locked 60 FPS" width="600" />
+</p>
+
 ReplicantDragoon includes a cross-platform **Custom Assets & HD Texture Pack Engine** that works identically across **Windows (Direct3D 11 & Vulkan)**, **macOS (Metal)**, **Linux x86\_64 / ARM64 (Vulkan)**, and **Android (Vulkan)**.
 
 > **BYOD / Custody Notice:** ReplicantDragoon does **not** ship copyrighted game textures or derived HD texture packs in Git or releases. You dump and upscale textures locally from your own legal copy of *Panzer Dragoon Orta* (USA, Title ID `0x53450007`), or install community-made replacement packs using the canonical hash layout below.

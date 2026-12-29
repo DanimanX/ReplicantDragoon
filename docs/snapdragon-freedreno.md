@@ -1,7 +1,7 @@
 # Linux ARM64 Snapdragon + Freedreno (Turnip) Guide
 
 <p align="center">
-  <img src="../assets/dragoon_gameplay_ep1.gif" alt="ReplicantDragoon — Panzer Dragoon Orta Episode 1 gameplay on Snapdragon/Vulkan" width="576" />
+  <img src="../assets/dragoon_hd1080p_combat.gif" alt="ReplicantDragoon — Panzer Dragoon Orta Episode 1 gameplay with 1080p HD Texture Pack on Snapdragon/Vulkan" width="576" />
 </p>
 
 ReplicantDragoon applies the complete **ProjectTenshin** Snapdragon + Adreno TBDR Vulkan optimization suite to *Panzer Dragoon Orta*:
