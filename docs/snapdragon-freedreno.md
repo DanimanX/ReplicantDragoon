@@ -1,7 +1,12 @@
 # Linux ARM64 Snapdragon + Freedreno (Turnip) Guide
 
+<p align="center">
+  <img src="../assets/dragoon_gameplay_ep1.gif" alt="ReplicantDragoon — Panzer Dragoon Orta Episode 1 gameplay on Snapdragon/Vulkan" width="576" />
+</p>
+
 ReplicantDragoon applies the complete **ProjectTenshin** Snapdragon + Adreno TBDR Vulkan optimization suite to *Panzer Dragoon Orta*:
 
+- **Parallel Pre-Game Shader & Pipeline Precompiler**: Compiles all missing shaders across multi-core worker threads before gameplay begins (automatically skipping cached `.ptspv` files) and warms driver ISA into persistent `VkPipelineCache` (`vk_pipeline_cache.bin`).
 - **Async Vulkan Render Thread**: Decouples guest x86-lifted execution from Vulkan command buffer submission and `vkQueuePresentKHR`.
 - **Recycled `DrawSegment` Pool**: Zero per-frame heap churn during heavy particle/laser barrages.
 - **Lock-Free 32-Entry L1 Pipeline & Texture Caches**: Eliminates mutex contention and redundant state lookups on Adreno.

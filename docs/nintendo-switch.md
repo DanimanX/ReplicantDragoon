@@ -1,6 +1,10 @@
-# ProjectTenshin — Nintendo Switch (.nro, devkitA64 + Turbo Switch Vulkan)
+# ReplicantDragoon — Nintendo Switch (.nro, devkitA64 + Turbo Switch Vulkan)
 
-This guide covers the **Nintendo Switch (`.nro`)** port of **ProjectTenshin**,
+<p align="center">
+  <img src="../assets/dragoon_gameplay_canyon.gif" alt="ReplicantDragoon — Panzer Dragoon Orta Episode 1 canyon gameplay" width="576" />
+</p>
+
+This guide covers the **Nintendo Switch (`.nro`)** port of **ReplicantDragoon**,
 powered by **devkitA64 + libnx** and **Turbo Switch Vulkan**
 ([kkozhelin/turbo-switch-vulkan](https://github.com/kkozhelin/turbo-switch-vulkan),
 Mesa 26.2.3 NVK static `libvulkan.a` over `VK_NN_vi_surface`), following the
@@ -21,17 +25,17 @@ same packaging pipeline proven in
   in `win32_compat.c` and `save_transaction.cpp`.
 - **Switch `.nro` packaging** (`platform/switch/make_nro.sh`): builds inside
   `devkitpro/devkita64:latest`, strips the ELF, attaches NACP metadata and the
-  256×256 JPEG ProjectTenshin icon, and produces
-  `dist/ProjectTenshin-<version>-switch.zip`.
+  256×256 JPEG ReplicantDragoon icon, and produces
+  `dist/ReplicantDragoon-<version>-switch.zip`.
 
 ## Installation on Nintendo Switch (Atmosphere)
 
-1. Extract `ProjectTenshin-<version>-switch.zip` onto the root of your SD card
+1. Extract `ReplicantDragoon-<version>-switch.zip` onto the root of your SD card
    so you have:
    ```text
-   sdmc:/switch/ProjectTenshin/ProjectTenshin.nro
-   sdmc:/switch/ProjectTenshin/disc/
-   sdmc:/switch/ProjectTenshin/saves/
+   sdmc:/switch/ReplicantDragoon/ReplicantDragoon.nro
+   sdmc:/switch/ReplicantDragoon/disc/
+   sdmc:/switch/ReplicantDragoon/saves/
    ```
 2. Launch via **Title Takeover** (**hold R while launching any installed game**)
    so the homebrew receives full RAM access required by Mesa NVK Vulkan.

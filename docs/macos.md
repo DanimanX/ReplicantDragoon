@@ -1,5 +1,9 @@
 # macOS Guide (Apple Silicon ARM64 / Metal)
 
+<p align="center">
+  <img src="../assets/dragoon_gameplay_canyon.gif" alt="ReplicantDragoon — Panzer Dragoon Orta Episode 1 gameplay" width="576" />
+</p>
+
 ReplicantDragoon runs natively on **Apple Silicon (M1 / M2 / M3 / M4)** via **SDL3 GPU Metal** with native AArch64 cooperative fibers (`fiber_switch_arm64.S`), NEON-accelerated index range scanning, and zero Rosetta translation.
 
 ## Prerequisites

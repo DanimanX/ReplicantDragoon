@@ -1,5 +1,9 @@
 # Linux x86_64 Vulkan Guide
 
+<p align="center">
+  <img src="../assets/dragoon_gameplay_ep1.gif" alt="ReplicantDragoon — Panzer Dragoon Orta Episode 1 gameplay on Linux Vulkan" width="576" />
+</p>
+
 ReplicantDragoon supports **Linux x86_64** desktops, laptops, and handhelds (Steam Deck, ROG Ally, Legion Go, MSI Claw) through **SDL3 GPU Vulkan** (Mesa RADV, Mesa Intel ANV, or NVIDIA proprietary Vulkan 1.3).
 
 ## Prerequisites (Ubuntu / Debian)

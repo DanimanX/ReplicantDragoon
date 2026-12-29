@@ -1,5 +1,9 @@
 # Windows x64 Guide (D3D11 + Vulkan)
 
+<p align="center">
+  <img src="../assets/dragoon_gameplay_ep1.gif" alt="ReplicantDragoon — Panzer Dragoon Orta Episode 1 gameplay" width="576" />
+</p>
+
 ReplicantDragoon targets **Windows 10 / 11 x64** as a first-class native platform with two selectable hardware rendering backends:
 
 - **Direct3D 11 (`recomp_program_runner.exe`)** — default low-overhead desktop backend with native BC1/BC2/BC3 (DXT1/3/5), MSAA 2×/4×/8×, and 1×–8× internal resolution scaling.

@@ -21,7 +21,7 @@ A native, multi-platform **static recompilation and decompilation port** of **Pa
 - **Android (`arm64-v8a` APK)** — **SDL3 + Vulkan** with ADPF 60 FPS hints, Snapdragon Prime/Gold pinning, ARM Mali/MediaTek DXT1/3/5 software fallback, persistent SPIR-V cache, toggleable touch controls, and Android SAF disc folder importer. See [docs/android.md](docs/android.md).
 - **Nintendo Switch (`.nro`)** — Powered by **devkitA64 + libnx + Turbo Switch Vulkan (Mesa 26.2.3 NVK)** with Tegra X1 GM20B Vulkan presentation and native AArch64 cooperative fibers. See [docs/nintendo-switch.md](docs/nintendo-switch.md).
 
-Built on the `xboxrecomp` static x86→C lifter and the **ProjectTenshin** native Xbox runtime, **ReplicantDragoon** lifts **17,543 functions** (`2,250,848` lines of C across 18 authenticated chunks + **122 verified XDK 4928 manual hooks**) from your legally owned *Panzer Dragoon Orta* `default.xbe` directly to native machine code — booting natively at **60 FPS on Apple Silicon Metal** through the SEGA / Smilebit / Sofdec intro logos, animated **Title Screen**, **Main Menu**, and **Difficulty Select** with native CoreAudio sound effects.
+Built on the `xboxrecomp` static x86→C lifter and the **ProjectTenshin** native Xbox runtime, **ReplicantDragoon** lifts **17,543 functions** (`2,250,848` lines of C across 18 authenticated chunks + **122 verified XDK 4928 manual hooks**) from your legally owned *Panzer Dragoon Orta* `default.xbe` directly to native machine code — running **full 3D in-game gameplay at locked 60 FPS** across Desktop Vulkan, Apple Silicon Metal, Windows D3D11/Vulkan, and Android Snapdragon/Adreno with full NV2A vertex/pixel shaders, 4-stage fixed-function combiners, parallel pre-game shader/pipeline precompilation with automatic cache skip, persistent `VkPipelineCache`, widescreen 16:9 HD scaling, and native audio.
 
 > **Bring Your Own Data (BYOD):** Zero copyrighted Xbox binaries, game assets, or ROM-derived compiled code are included in this repository or its GitHub Releases. You must supply your own legally obtained *Panzer Dragoon Orta* (USA) Xbox disc image and build your local runner with `./build_game.sh` (macOS/Linux) or `build_game.bat` (Windows).
 >
@@ -30,6 +30,18 @@ Built on the `xboxrecomp` static x86→C lifter and the **ProjectTenshin** nativ
 ---
 
 <div align="center">
+  <img src="assets/dragoon_gameplay_ep1.gif" alt="ReplicantDragoon — Real-time 16:9 HD Vulkan in-game capture of Panzer Dragoon Orta Episode 1 aerial combat at locked 60 FPS" width="640" />
+
+  <sub><strong>In-game capture (Episode 1 — Aerial Night Combat)</strong> running natively via <strong>SDL3 GPU Vulkan</strong> at <code>scale=2</code> (1707×960, 16:9 widescreen) and <strong>locked 60 FPS</strong> — full NV2A vertex/pixel shaders, rain, fire, imperial gunships, lock-on laser, HUD, and zero mid-game shader stalls.</sub>
+
+  <br/><br/>
+
+  <img src="assets/dragoon_gameplay_canyon.gif" alt="ReplicantDragoon — Real-time 16:9 HD Vulkan in-game capture of Panzer Dragoon Orta Episode 1 canyon flight and 360-degree camera" width="640" />
+
+  <sub><strong>In-game capture (Episode 1 — Canyon Flight &amp; 360° Camera)</strong> running natively at <strong>locked 60 FPS</strong> — full 3D environment textures, multi-stage fixed-function combiners, skinned dragon animations, and particle effects.</sub>
+
+  <br/><br/>
+
   <img src="assets/dragoon_title.gif" alt="ReplicantDragoon — Real-time Apple Silicon Metal capture of Panzer Dragoon Orta animated Title Screen at 60 FPS" width="640" />
 
   <sub><strong>Real-time capture</strong> from <code>recomp_program_runner</code> running natively on <strong>macOS Apple Silicon (ARM64 Metal)</strong> at 60 FPS — animated Title Screen reveal with rotating cyan sigil, particle sparkles, Orta fade-in, and zero declined draws.</sub>
@@ -55,7 +67,7 @@ Built on the `xboxrecomp` static x86→C lifter and the **ProjectTenshin** nativ
 | **`default.xbe` SHA-256** | `c1af4eafccc02e11105d606b177263216cb7aa71bf1fbe8486ddfc3b1b848d2c` |
 | **Static Lift Result** | **17,543 functions translated** + **122 verified XDK 4928 manual hooks** · **2,250,848 lines C** · **18 chunks** · `0` EBP prologue overrides |
 | **Manifest SHA-256** | `2a9fbcf90eef0d50452f140c73120764b5ac3259b30c128ecf64868551b19502` |
-| **Live Bring-Up Status** | **Booting at 60 FPS on Apple Silicon Metal** — SEGA / Smilebit / Sofdec logos → Animated Title Screen → Main Menu → Difficulty Select + native CoreAudio SFX |
+| **Live Bring-Up Status** | **Playable 3D Gameplay at locked 60 FPS** — Intro → Title Screen → Main Menu → Full Episode 1 & Tutorial 3D combat with complete NV2A shaders/textures, parallel pre-game shader/pipeline precompilation (automatic cache skip), persistent `VkPipelineCache`, and native audio |
 
 ---
 
@@ -66,7 +78,7 @@ ReplicantDragoon inherits and extends the full **ProjectTenshin** optimization s
 | Subsystem | Original Xbox Target | ReplicantDragoon Native Engineering |
 |---|---|---|
 | **CPU & Fibers** | Intel Pentium III Coppermine (x86-32 @ 733 MHz, SSE1 + MMX + x87) | Static AOT x86→C recompilation (`xboxrecomp`) with portable IEEE-754 math (`-ffp-contract=off -fno-strict-aliasing -fwrapv`), full MMX (`MMX_PSRLQ`/`MMX_PSLLQ`) + atomic (`RECOMP_ATOMIC_ADD32`) support, native AArch64/x86_64 cooperative fibers (`fiber_switch_arm64.S`), and **hybrid CPU cluster affinity** (`platform/linux/thread_affinity.h`) pinning guest execution to Prime/Gold/P-cores while keeping GPU/audio workers unpinned. |
-| **GPU Rendering** | NVIDIA NV2A (Direct3D 8.1, vertex programs, DXT1/3/5, pixel combiners) | **Async Vulkan / Metal / D3D11 render thread** (`d3d_presenter_sdl_gpu.cpp` & `d3d_presenter_d3d11.cpp`), **recycled `DrawSegment` pool** (zero per-frame heap churn), **lock-free 32-entry L1 pipeline & texture caches**, **async `UploadTexture`, `Gamma`, and `CopyBackbuffer`**, **3-frame pipeline**, **TBDR Clear+Flush merge**, **32-sample fast texture hash**, **NEON `index_range`**, **shaderc `-O` persistent disk SPIR-V cache**, **Adreno `D24S8` UBWC/LRZ depth**, and **DXT1/3/5 software fallback** for mobile GPUs. |
+| **GPU Rendering** | NVIDIA NV2A (Direct3D 8.1, vertex programs, DXT1/3/5, pixel combiners) | **Async Vulkan / Metal / D3D11 render thread** (`d3d_presenter_sdl_gpu.cpp` & `d3d_presenter_d3d11.cpp`), **parallel pre-game shader & pipeline precompiler** (reads user's `disc/shader_all.shp`, skips cached `.ptspv` automatically, warms Vulkan ISA into persistent `VkPipelineCache`), **decoupled `vs_cache`/`fs_cache`**, **recycled `DrawSegment` pool**, **lock-free L1 pipeline & texture caches with inline RT address filter**, **TBDR Clear+Flush merge**, **NEON `index_range`**, **Adreno `D24S8` UBWC/LRZ depth**, and **DXT1/3/5 software fallback** for mobile GPUs. |
 | **Audio & FMV** | NVIDIA MCPX APU + DirectSound 4928 + WMA + CRI Sofdec (`PSGSFD`) | Native **SDL3 Audio** & **XAudio2** output with Xbox ADPCM decoding, 3D distance attenuation, Doppler, HRTF, stereo reverb, and CRI Sofdec video pipeline integration. |
 | **Display** | 480i / 480p (4:3, anamorphic 16:9) | Native **1×–8× internal resolution scaling** (`RECOMP_D3D_SCALE`), hardware **MSAA 2×/4×/8×** (`RECOMP_D3D_MSAA`), true **16:9 / 16:10 / Ultrawide** 3D frustum widening (`RECOMP_D3D_WIDESCREEN`), and `RECOMP_FULLSCREEN=1`. |
 | **Disc Extraction** | Xbox XDVDFS / XISO image | Built-in **pure-Python XDVDFS extractor** in `tools/extract_iso.py` (with automatic XboxDev `extract-xiso` support when installed) — zero external extraction tools needed on Windows, macOS, or Linux. |
@@ -177,7 +189,8 @@ ctest --test-dir build/recomp-runtime --output-on-failure
 | `RECOMP_D3D_WIDESCREEN` | `16:9` | Aspect ratio (`4:3`, `16:9`, `16:10`, or custom `W:H`) with true 3D frustum expansion. |
 | `RECOMP_VK_DEPTH_FORMAT` | `auto` | `auto` selects `D24_UNORM_S8_UINT` on Adreno/Freedreno UBWC/LRZ and `D32_FLOAT_S8_UINT` on Metal/desktop. |
 | `RECOMP_VK_SIMPLE_WATER` | `0` | Set `1` to simplify heavy water shader passes on mobile Adreno 6xx GPUs. |
-| `REPLICANTDRAGOON_SHADER_CACHE` | `~/.cache/replicantdragoon/spirv-cache` | Persistent on-disk SPIR-V shader cache directory (`REPLICANTDRAGOON_DISABLE_SHADER_CACHE=1` to disable). |
+| `REPLICANTDRAGOON_SHADER_CACHE` | `~/.cache/replicantdragoon/spirv-cache` | Persistent on-disk SPIR-V, `pipelines_v7.bin`, and `vk_pipeline_cache.bin` directory (`REPLICANTDRAGOON_DISABLE_SHADER_CACHE=1` to disable). |
+| `RECOMP_SKIP_PRECOMPILE` | `0` | Set `1` to bypass the pre-game parallel shader/pipeline precompiler (by default, cached shaders are automatically skipped). |
 | `PROJECTTENSHIN_PIN_PERF` | `1` | Pins guest execution to Prime/Gold/P-cores on hybrid CPUs while leaving GPU/audio workers unpinned. |
 | `RECOMP_FULLSCREEN` | `0` | Set `1` to launch directly in fullscreen mode. |
 | `RECOMP_PERF_COUNTER` | `0` | Set `1` to log per-second FPS, average/worst frame time, and draw calls to `stderr`. |
