@@ -45,6 +45,7 @@ constexpr uint16_t kXboxRThumb    = 0x0080u;
 
 SDL_AudioDeviceID g_audio_dev = 0;
 bool g_audio_ready = false;
+bool g_audio_paused = false;
 PadState g_pads[RECOMP_INPUT_PORT_COUNT];
 bool g_pads_inited = false;
 RecompInputComboHook g_combo_hook = nullptr;
@@ -178,6 +179,21 @@ void recomp_audio_output_shutdown(void)
 }
 
 void recomp_audio_output_reset_voice(uint32_t) {}
+
+void recomp_audio_output_set_voice_volume(uint32_t, int32_t) {}
+
+void recomp_audio_output_set_paused(int paused)
+{
+    g_audio_paused = (paused != 0);
+    if (g_audio_dev != 0) {
+        SDL_PauseAudioDevice(g_audio_dev, g_audio_paused ? 1 : 0);
+    }
+}
+
+int recomp_audio_output_is_paused(void)
+{
+    return g_audio_paused ? 1 : 0;
+}
 
 int recomp_audio_output_enabled(void)
 {
