@@ -138,6 +138,8 @@ constexpr char kDrawShaderTexTransformPrologue[] =
     "    row_major float4x4 tex_mat[4];\n"
     "    float4 tex_flags;\n"
     "    float4 tex_coord_idx;\n"
+    "    row_major float4x4 world_view;\n"
+    "    row_major float4x4 normal_view;\n"
     "};\n"
     "cbuffer TexTransformUniforms : register(b2) {\n"
     "    TexTransformData tt;\n"
@@ -194,11 +196,14 @@ constexpr char kDrawShaderFixedStageHelpers[] =
     "    if (op == 14) return lerp(a2.rgb, a1.rgb, tex.a);\n"
     "    if (op == 15) return lerp(a2.rgb, a1.rgb, tfac.a);\n"
     "    if (op == 16) return saturate(a1.rgb + a2.rgb * (1.0f - tex.a));\n"
-    "    if (op == 17) return saturate(a1.rgb + a1.a * a2.rgb);\n"
-    "    if (op == 18) return saturate(a1.rgb * a2.rgb + a1.aaa);\n"
-    "    if (op == 19) return saturate((1.0f - a1.a) * a2.rgb + a1.rgb);\n"
-    "    if (op == 20) return saturate((1.0f - a1.rgb) * a2.rgb + a1.aaa);\n"
-    "    if (op == 21) return saturate(dot(a1.rgb * 2.0f - 1.0f, a2.rgb * 2.0f - 1.0f)).xxx;\n"
+    "    if (op == 17) return a1.rgb * a2.rgb;\n"
+    "    if (op == 18) return saturate(a1.rgb + a1.a * a2.rgb);\n"
+    "    if (op == 19) return saturate(a1.rgb * a2.rgb + a1.aaa);\n"
+    "    if (op == 20) return saturate((1.0f - a1.a) * a2.rgb + a1.rgb);\n"
+    "    if (op == 21) return saturate((1.0f - a1.rgb) * a2.rgb + a1.aaa);\n"
+    "    if (op == 22) return saturate(dot(a1.rgb * 2.0f - 1.0f, a2.rgb * 2.0f - 1.0f)).xxx;\n"
+    "    if (op == 23) return saturate(cur.rgb + a1.rgb * a2.rgb);\n"
+    "    if (op == 24) return lerp(a2.rgb, a1.rgb, cur.rgb);\n"
     "    return a1.rgb * a2.rgb;\n"
     "}\n"
     "float ff_eval_alpha(int op, float4 a1, float4 a2, float4 cur, float4 diff, float4 tex, float4 tfac) {\n"
@@ -578,7 +583,7 @@ void releaseCom(T *&object)
 /* ponytail: 16 pipelines cover the measured ten-pipeline pool working set.
    Revisit the bound if another scene exceeds it and causes compilation churn. */
 constexpr uint32_t kDrawPipelineSlots = 64u;
-constexpr uint32_t kTexTransformFloats = 72u;
+constexpr uint32_t kTexTransformFloats = 104u;
 constexpr uint32_t kExtraFragmentFloats = 148u;
 
 struct DrawPipeline {
@@ -1857,6 +1862,8 @@ bool drawShaderSource(
 
     if (pipeline.has_program_attrs) {
         if (!pipeline.program_count) return false;
+        const bool two_sided = recomp_d3d_vertex_program_uses_back_color(
+            pipeline.program, pipeline.program_count);
         std::string vs_body;
         if (!recomp_d3d_vertex_program_source_ex(
                 pipeline.program, pipeline.program_count,
@@ -1884,18 +1891,24 @@ bool drawShaderSource(
              "    float4 tc0 : TEXCOORD10;\n"
              "    float4 tc1 : TEXCOORD11;\n"
              "    float4 tc2 : TEXCOORD12;\n"
-             "    float4 tc3 : TEXCOORD13;\n"
-             "};\n";
+             "    float4 tc3 : TEXCOORD13;\n";
+        if (two_sided) {
+            s += "    float4 back_color : COLOR1;\n"
+                 "    float3 back_specular : TEXCOORD14;\n";
+        }
+        s += "};\n";
         s += "VSOut vs_main(VSIn input) {\n"
              "    VSOut output = (VSOut)0;\n"
              "    output.fog = 1.0f;\n" + vs_body +
              "    return output;\n"
              "}\n";
-        s += "float4 ps_main(VSOut input) : SV_TARGET {\n"
-             "    float4 shaded = input.color;\n";
+        s += two_sided
+            ? "float4 ps_main(VSOut input, bool front_facing : SV_IsFrontFace) : SV_TARGET {\n"
+            : "float4 ps_main(VSOut input) : SV_TARGET {\n";
+        s += "    float4 shaded = input.color;\n";
         if (pipeline.has_pixel_shader) {
             std::string ps_body;
-            if (!recomp_d3d_pixel_program_hlsl_source(pipeline.pixel_shader, ps_body)) return false;
+            if (!recomp_d3d_pixel_program_hlsl_source(pipeline.pixel_shader, ps_body, two_sided)) return false;
             s += ps_body;
         } else if (pipeline.has_fixed_stages) {
             s += "    float2 _uv0 = input.tc0.xy / (abs(input.tc0.w) > 1e-6f ? input.tc0.w : 1.0f);\n"
@@ -1951,8 +1964,7 @@ bool drawShaderSource(
     char source[24576];
     buildDrawShaderSource(layout, prologue.c_str(), use_extra_stages, source, sizeof source);
     compiled_source = source;
-    if (layout.normal_offset != RECOMP_D3D_FVF_ABSENT && !layout.pretransformed &&
-        layout.diffuse_offset == RECOMP_D3D_FVF_ABSENT) {
+    if (layout.normal_offset != RECOMP_D3D_FVF_ABSENT && !layout.pretransformed) {
         std::string lighting = "    if (directional_flags.x > 0.5f) {\n"
             "        float3 n = mul(float4(input.normal,0),directional_normals[0]).xyz;\n"
             "        float3 world_pos = mul(float4(input.position,1),light_world[0]).xyz;\n";
@@ -1970,7 +1982,16 @@ bool drawShaderSource(
                 std::to_string(layout.blend_weight_count)+"]).xyz; }\n";
         }
         lighting += "        if (directional_flags.y > 0.5f && dot(n,n)>0) n *= rsqrt(dot(n,n));\n"
-            "        float3 rgb=directional_base.rgb, spec=0;\n"
+            "        int _csrc = (int)(directional_base.w + 0.5f);\n"
+            "        float3 _mat_diff = ((_csrc & 1) != 0) ? output.color.rgb : directional_material.rgb;\n"
+            "        float3 _mat_spec = float3(1.0f, 1.0f, 1.0f);\n";
+        if (layout.specular_offset != RECOMP_D3D_FVF_ABSENT) {
+            lighting += "        if ((_csrc >> 1) == 2) _mat_spec = output.lit_specular;\n";
+        }
+        if (layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT) {
+            lighting += "        if ((_csrc >> 1) == 1) _mat_spec = output.color.rgb;\n";
+        }
+        lighting += "        float3 rgb=directional_base.rgb, spec=0;\n"
             "        for (uint i=0; i<(uint)directional_flags.z; ++i) {\n"
             "            float3 l = directional_directions[i].xyz; float atten = 1;\n"
             "            if (light_positions[i].w > 0.5f) {\n"
@@ -1980,12 +2001,12 @@ bool drawShaderSource(
             "                atten = d <= light_attenuation[i].w && denominator > 0 ? 1/denominator : 0;\n"
             "                l = d > 0 ? l/d : float3(0,0,0);\n"
             "            }\n"
-            "            rgb += (directional_material.rgb * directional_colors[i].rgb * max(0,dot(n,l)) + light_ambient[i].rgb) * atten;\n"
+            "            rgb += (_mat_diff * directional_colors[i].rgb * max(0,dot(n,l)) + light_ambient[i].rgb) * atten;\n"
             "            if (light_view.w > 0 && dot(n,l) > 0)\n"
-            "                spec += atten*light_specular[i].rgb*pow(max(dot(n,normalize(l+light_view.xyz)),1e-6f),light_view.w);\n"
+            "                spec += atten*_mat_spec*light_specular[i].rgb*pow(max(dot(n,normalize(l+light_view.xyz)),1e-6f),light_view.w);\n"
             "        }\n"
             "        output.color.rgb=saturate(rgb);\n"
-            "        if (directional_flags.w > 0.5f) output.color.a=directional_material.a;\n"
+            "        if (directional_flags.w > 0.5f && (_csrc & 1) == 0) output.color.a=directional_material.a;\n"
             "        output.lit_specular=saturate(spec);\n"
             "    }\n";
         const auto uv = compiled_source.find("    output.texcoord =");
@@ -2015,21 +2036,38 @@ bool drawShaderSource(
             tc_code += "    _uv[1] = _uv[0]; _uv[2] = _uv[0]; _uv[3] = _uv[0];\n";
         }
         if (pipeline.has_tex_transforms && !pipeline.program_count) {
+            const bool has_norm_attr = layout.normal_offset != RECOMP_D3D_FVF_ABSENT && !layout.pretransformed;
+            tc_code +=
+                "    float3 _cam_pos = mul(float4(input.position.xyz, 1.0f), tt.world_view).xyz;\n"
+                "    float3 _cam_nrm = ";
+            tc_code += has_norm_attr
+                ? "mul(float4(input.normal, 0.0f), tt.normal_view).xyz;\n"
+                  "    if (dot(_cam_nrm, _cam_nrm) > 0.0f) _cam_nrm = normalize(_cam_nrm);\n"
+                : "float3(0.0f, 0.0f, 1.0f);\n";
             tc_code +=
                 "    float4 _tcout[4];\n"
                 "    [unroll] for (int _s = 0; _s < 4; ++_s) {\n"
                 "        uint _tci = (uint)tt.tex_coord_idx[_s];\n"
-                "        float2 _base_uv = _uv[_tci & 3u];\n"
+                "        uint _tci_mode = _tci & 0xffff0000u;\n"
+                "        float4 _src_tc = float4(_uv[_tci & 3u], 1.0f, 0.0f);\n"
+                "        if (_tci_mode == 0x00010000u) _src_tc = float4(_cam_nrm, 1.0f);\n"
+                "        else if (_tci_mode == 0x00020000u) _src_tc = float4(_cam_pos, 1.0f);\n"
+                "        else if (_tci_mode == 0x00030000u) {\n"
+                "            float3 _vdir = dot(_cam_pos, _cam_pos) > 0.0f ? normalize(_cam_pos) : float3(0.0f, 0.0f, 1.0f);\n"
+                "            _src_tc = float4(reflect(_vdir, _cam_nrm), 1.0f);\n"
+                "        }\n"
                 "        uint _tf = (uint)tt.tex_flags[_s];\n"
                 "        uint _cnt = _tf & 255u;\n"
                 "        if (_cnt >= 2u) {\n"
-                "            float4 _tr = mul(float4(_base_uv, 1.0f, 0.0f), tt.tex_mat[_s]);\n"
+                "            float4 _tr = mul(_src_tc, tt.tex_mat[_s]);\n"
                 "            if ((_tf & 256u) != 0u) {\n"
                 "                if (_cnt == 3u) _tr = float4(_tr.xy, 0.0f, _tr.z);\n"
                 "            } else { _tr.w = 1.0f; }\n"
                 "            _tcout[_s] = _tr;\n"
+                "        } else if (_tci_mode != 0u) {\n"
+                "            _tcout[_s] = float4(_src_tc.xyz, 1.0f);\n"
                 "        } else {\n"
-                "            _tcout[_s] = float4(_base_uv, 0.0f, 1.0f);\n"
+                "            _tcout[_s] = float4(_src_tc.xy, 0.0f, 1.0f);\n"
                 "        }\n"
                 "    }\n"
                 "    output.tc0 = _tcout[0]; output.tc1 = _tcout[1]; output.tc2 = _tcout[2]; output.tc3 = _tcout[3];\n"
@@ -3823,6 +3861,8 @@ RecompD3dPresenterError submitDraw(
         float *constants = draw_constants + 140 + 192 * 4;
         std::memcpy(constants, light.normal_transforms, sizeof light.normal_transforms);
         std::memcpy(constants+64, light.ambient_emissive, sizeof light.ambient_emissive);
+        constants[67] = static_cast<float>((light.diffuse_from_vertex ? 1u : 0u) |
+                                           ((light.specular_source & 3u) << 1u));
         std::memcpy(constants+68, light.material_diffuse, sizeof light.material_diffuse);
         std::memcpy(constants+72, light.directions, sizeof light.directions);
         std::memcpy(constants+104, light.colors, sizeof light.colors);
@@ -3904,6 +3944,8 @@ RecompD3dPresenterError submitDraw(
             tt_buf[64u + st] = static_cast<float>(draw.tex_transform_flags[st]);
             tt_buf[68u + st] = static_cast<float>(draw.texcoord_index[st]);
         }
+        std::memcpy(tt_buf + 72u, draw.texgen_world_view, 64u);
+        std::memcpy(tt_buf + 88u, draw.texgen_normal_view, 64u);
         if (!uploadBuffer(presenter, presenter->tex_transform_buffer, tt_buf, sizeof tt_buf)) {
             return RECOMP_D3D_PRESENTER_HOST_FAILURE;
         }

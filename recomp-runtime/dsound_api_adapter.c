@@ -58,8 +58,15 @@ enum {
     BUF_SET_MIX_BINS = 0x002c254au,
     BUF_PLAY = 0x002c2582u,
     BUF_STOP = 0x002c25a6u,
+    BUF_PAUSE = 0x002c25beu,
     BUF_SET_BUFFER_DATA = 0x002c451du,
     BUF_SET_HEADROOM = 0x002c252eu,
+    BUF_SET_MAX_DISTANCE = 0x002c386bu,
+    BUF_SET_MODE = 0x002c38b3u,
+    BUF_SET_DISTANCE_FACTOR = 0x002c393du,
+    BUF_SET_ROLLOFF_FACTOR = 0x002c3985u,
+    DS_SET_DISTANCE_FACTOR = 0x002c43ddu,
+    DS_SET_ROLLOFF_FACTOR = 0x002c44a4u,
 #else
     DIRECT_SOUND_CREATE = 0x001c7fd9u,        /* (guid, ppDS, punk) */
     DIRECT_SOUND_DO_WORK = 0x001c760du,       /* () */
@@ -118,6 +125,7 @@ enum {
     DSBLOCK_ENTIREBUFFER = 2u,
     DSBSTATUS_PLAYING = 1u,
     DSBSTATUS_LOOPING = 4u,
+    DSBSTATUS_PAUSED = 0x10u,
 
     /* DSOUND full HRTF response bank and [61][31] index map; Japan 4134
        carries the same bytes. */
@@ -137,11 +145,17 @@ typedef struct Buffer {
     uint32_t samples_per_second;
     uint32_t block_align;
     RecompDsoundBufferModel model, output_model;
-    /* CTRL3D mono voices: library 3D state, rendered through the HRTF. */
+    /* CTRL3D mono voices: library 3D state, rendered through the HRTF (DOA3)
+       or distance-attenuated stereo mixer (PDO, is3d_atten). */
     int is3d;
-    float position[3], velocity[3], min_distance, max_distance, doppler;
+    int is3d_atten;
+    int paused;
+    int stream_stalled;
+    uint32_t mode_3d;
+    float position[3], velocity[3], min_distance, max_distance, rolloff_factor, doppler;
     int32_t attenuation; /* distance term, hundredths of dB */
     uint32_t base_hz;    /* SetFrequency before Doppler */
+    uint64_t last_guest_touch_ms;
     RecompHrtfVoice hrtf;
     uint64_t send_frame; /* bus frame after this voice's last reverb send */
     /* Names each restart of this buffer's playback for heard[]; saved with the
@@ -165,6 +179,8 @@ static Heard heard[BUFFER_COUNT];
    so a create run again gets a new name. */
 static uint32_t identity[BUFFER_COUNT], identities;
 static float listener_position_xyz[3], listener_velocity_xyz[3];
+static float listener_rolloff_factor = 1.0f;
+static float listener_distance_factor = 1.0f;
 /* 3D voices' I3DL2 mix-bin sends, summed at 48 kHz frames since the clock origin. */
 static RecompReverb reverb;
 static float reverb_send[REVERB_RING];
@@ -199,6 +215,8 @@ void recomp_dsound_api_reset(void)
         if (buffers[i].owned_data) recomp_kernel_free_pool(buffers[i].owned_data);
     }
     memset(buffers, 0, sizeof buffers);
+    listener_rolloff_factor = 1.0f;
+    listener_distance_factor = 1.0f;
     recomp_audio_output_reset_voice(REVERB_SLOT);
     memset(&reverb, 0, sizeof reverb);
     memset(reverb_send, 0, sizeof reverb_send);
@@ -477,10 +495,28 @@ static void pump_buffer(Buffer *clock, uint64_t now)
         pump_heard(clock, now);
         return;
     }
-    if (!output->playing || clock->pcm == NULL ||
+    if (!output->playing || clock->paused || clock->pcm == NULL ||
         now <= output->last_ms || now - output->last_ms < 10u) {
         return;
     }
+#ifdef RECOMP_PDO_USA_BINDINGS
+    /* Looping streaming ring buffers (owned_data != 0) rely on the guest thread
+       refilling PCM ahead of the play cursor. If the guest stalls, pauses, or
+       loads for >350 ms without touching the ring buffer, silence the host voice
+       instead of endlessly re-pumping stale ring data ("stuck audio"). */
+    if (clock->owned_data != 0u &&
+        (output->play_flags & RECOMP_DSOUND_PLAY_LOOPING) &&
+        clock->last_guest_touch_ms != 0u &&
+        now > clock->last_guest_touch_ms + 350u) {
+        if (!clock->stream_stalled) {
+            clock->stream_stalled = 1;
+            recomp_audio_output_reset_voice((uint32_t)(clock - buffers));
+        }
+        output->last_ms = now;
+        return;
+    }
+    clock->stream_stalled = 0;
+#endif
     const uint64_t start_ms = output->last_ms;
     uint32_t offset = 0u;
     uint32_t bytes = recomp_dsound_buffer_consume(output, now, &offset);
@@ -512,12 +548,19 @@ static void output_span(Buffer *clock, RecompDsoundBufferModel *play,
     if (adpcm) {
         uint32_t block_bytes = XBOX_ADPCM_BLOCK_BYTES * channels;
         uint32_t decoded_bytes = XBOX_ADPCM_BLOCK_SAMPLES * channels * 2u;
+        uint32_t end = (play->play_flags & RECOMP_DSOUND_PLAY_LOOPING) ? play->loop_end_bytes : play->size_bytes;
         for (uint32_t written = 0u; written < bytes;) {
             uint8_t block[XBOX_ADPCM_BLOCK_BYTES * 2];
             int16_t decoded[XBOX_ADPCM_BLOCK_SAMPLES * 2];
+            if (offset >= end) {
+                if (play->play_flags & RECOMP_DSOUND_PLAY_LOOPING) offset = play->loop_start_bytes;
+                else break;
+            }
             uint32_t within = offset % decoded_bytes;
             uint32_t count = decoded_bytes - within;
+            if (count > end - offset) count = end - offset;
             if (count > bytes - written) count = bytes - written;
+            if (count == 0u) break;
             memcpy(block, clock->pcm + offset / decoded_bytes * block_bytes,
                 block_bytes);
             if (!xbox_adpcm_decode_block(block, block_bytes, channels,
@@ -528,18 +571,29 @@ static void output_span(Buffer *clock, RecompDsoundBufferModel *play,
             memcpy(pcm + written, (uint8_t *)decoded + within, count);
             written += count;
             offset += count;
-            if (offset == ((play->play_flags & RECOMP_DSOUND_PLAY_LOOPING) ? play->loop_end_bytes : play->size_bytes)) offset = play->loop_start_bytes;
+            if (offset >= end) {
+                if (play->play_flags & RECOMP_DSOUND_PLAY_LOOPING) offset = play->loop_start_bytes;
+                else break;
+            }
         }
         bits = 16u;
     } else {
+        uint32_t end = (play->play_flags & RECOMP_DSOUND_PLAY_LOOPING) ? play->loop_end_bytes : play->size_bytes;
         for (uint32_t written = 0u; written < bytes;) {
-            uint32_t end = (play->play_flags & RECOMP_DSOUND_PLAY_LOOPING) ? play->loop_end_bytes : play->size_bytes;
+            if (offset >= end) {
+                if (play->play_flags & RECOMP_DSOUND_PLAY_LOOPING) offset = play->loop_start_bytes;
+                else break;
+            }
             uint32_t count = end - offset;
             if (count > bytes - written) count = bytes - written;
+            if (count == 0u) break;
             memcpy(pcm + written, clock->pcm + offset, count);
             written += count;
             offset += count;
-            if (offset == ((play->play_flags & RECOMP_DSOUND_PLAY_LOOPING) ? play->loop_end_bytes : play->size_bytes)) offset = play->loop_start_bytes;
+            if (offset >= end) {
+                if (play->play_flags & RECOMP_DSOUND_PLAY_LOOPING) offset = play->loop_start_bytes;
+                else break;
+            }
         }
     }
     const uint32_t slot = (uint32_t)(clock - buffers);
@@ -609,6 +663,7 @@ static void *output_pump_loop(void *unused)
         const struct timespec pause = {0, 5000000L};
         nanosleep(&pause, NULL);
 #endif
+        if (recomp_audio_output_is_paused()) continue;
         LOCK_AUDIO();
         const bool frame = frame_clock();
         const uint64_t now = frame ? guest_pump_ms : now_ms();
@@ -714,7 +769,7 @@ static void reset_output(Buffer *buffer)
 /* 0x001C9B9A: total 3D pitch clamps to [-32767, 8191] at 4096 per octave from 48 kHz. */
 static uint32_t doppler_hz(const Buffer *buffer)
 {
-    if (!buffer->is3d) return buffer->base_hz;
+    if (!buffer->is3d && !buffer->is3d_atten) return buffer->base_hz;
     double hz = buffer->base_hz * (double)buffer->doppler;
     return (uint32_t)lround(hz < 187.53 ? 187.53 : hz > 191967.5 ? 191967.5 : hz);
 }
@@ -730,35 +785,62 @@ static uint32_t apply_frequency(Buffer *buffer)
     return result;
 }
 
-/* DSOUND 3936 per-voice 3D terms with the listener factors, orientation and
-   cones DOA3 leaves at their defaults (all factors 1, +z ahead, +y up). */
+/* DSOUND 3936/4928 per-voice 3D terms. On DOA3, mono CTRL3D voices also render
+   through the guest HRTF bank; on PDO, CTRL3D voices apply distance attenuation
+   and Doppler without reading DOA3-only HRTF addresses. */
 static void update_3d(Buffer *buffer)
 {
     static const uint8_t *bank, *map;
     float d[3], n[3] = {0.0f, 0.0f, 0.0f}, u = 0.0f, azimuth, elevation;
-    if (!buffer->is3d) return;
-    for (int i = 0; i < 3; ++i) d[i] = buffer->position[i] - listener_position_xyz[i];
+    const int32_t prev_atten = buffer->attenuation;
+    if (!buffer->is3d && !buffer->is3d_atten) return;
+    if (buffer->mode_3d == 2u) { /* DS3DMODE_DISABLE */
+        buffer->attenuation = 0;
+        buffer->doppler = 1.0f;
+        if (buffer->attenuation != prev_atten) {
+            recomp_audio_output_set_voice_volume((uint32_t)(buffer - buffers), buffer->volume);
+        }
+        return;
+    }
+    if (buffer->mode_3d == 1u) { /* DS3DMODE_HEADRELATIVE */
+        for (int i = 0; i < 3; ++i) d[i] = buffer->position[i];
+    } else {
+        for (int i = 0; i < 3; ++i) d[i] = buffer->position[i] - listener_position_xyz[i];
+    }
     const float distance = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
     for (int i = 0; distance > 0.0f && i < 3; ++i) n[i] = d[i] / distance;
 
-    /* 0x001C9F93, rolloff 1: inverse distance from min distance, held past max. */
-    const float m = buffer->min_distance, cap = buffer->max_distance;
-    if (distance <= m) {
+    /* 0x001C9F93: inverse distance from min distance, held past max, scaled by rolloff. */
+    const float m = buffer->min_distance > 1e-6f ? buffer->min_distance : 1e-6f;
+    const float cap = buffer->max_distance >= m ? buffer->max_distance : m;
+    const float rolloff = buffer->rolloff_factor * listener_rolloff_factor;
+    if (!isfinite(distance) || !isfinite(m) || !isfinite(rolloff)) {
+        buffer->attenuation = -10000;
+    } else if (distance <= m || rolloff <= 0.0f) {
         buffer->attenuation = 0;
     } else {
-        float a = truncf(-2000.0f * log10f(distance < cap ? distance / m : cap / m));
+        const float clamped = distance < cap ? distance : cap;
+        float a = truncf(-2000.0f * rolloff * log10f(clamped / m));
         /* NaN from non-finite guest positions takes the silent branch. */
         buffer->attenuation = !(a > -10000.0f) ? -10000 : a > 0.0f ? 0 : (int32_t)a;
     }
+    if (buffer->attenuation != prev_atten) {
+        recomp_audio_output_set_voice_volume((uint32_t)(buffer - buffers),
+            buffer->volume + buffer->attenuation);
+    }
 
     /* 0x001CA31A: linear Doppler, radial speed clamped below the speed of sound (342). */
+    const float dist_scale = (isfinite(listener_distance_factor) && listener_distance_factor > 0.0f)
+        ? listener_distance_factor : 1.0f;
     for (int i = 0; i < 3; ++i) u += (buffer->velocity[i] - listener_velocity_xyz[i]) * n[i];
+    u *= dist_scale;
     u = !isfinite(u) ? 0.0f : u < -341.0f ? -341.0f : u > 341.0f ? 341.0f : u;
     buffer->doppler = fminf(10.0f, 1.0f - u / 342.0f);
     if (doppler_hz(buffer) != buffer->output_model.sample_rate && buffer->output_model.size_bytes) {
         apply_frequency(buffer);
     }
 
+    if (!buffer->is3d) return;
     if (bank == NULL) {
         bank = recomp_memory(HRTF_BANK, HRTF_BANK_SIZE);
         map = recomp_memory(HRTF_MAP, HRTF_MAP_SIZE);
@@ -834,7 +916,9 @@ static void create_sound_buffer(void)
         .volume = -headroom,
         .min_distance = 1.0f,
         .max_distance = 1000000000.0f,
+        .rolloff_factor = 1.0f,
         .doppler = 1.0f,
+        .last_guest_touch_ms = now_ms(),
     };
     if (size > UINT32_MAX - 31u ||
         (buffer->format != 1u && buffer->format != 0x69u) ||
@@ -851,11 +935,13 @@ static void create_sound_buffer(void)
     buffer->base_hz = buffer->samples_per_second;
 #ifdef RECOMP_PDO_USA_BINDINGS
     /* HRTF_BANK/HRTF_MAP addresses are DOA3-specific; render 3D voices through
-       the standard stereo mixer to avoid out-of-bounds table reads. */
+       the stereo mixer while still applying full 3D distance attenuation. */
     buffer->is3d = 0;
+    buffer->is3d_atten = (*recomp_memory_u32(desc + 4u) & 0x10u) != 0u;
 #else
     buffer->is3d = (*recomp_memory_u32(desc + 4u) & 0x10u) && buffer->channels == 1u &&
         (buffer->format == 0x69u || buffer->bits == 16u);
+    buffer->is3d_atten = 0;
 #endif
     update_3d(buffer);
     buffer->hrtf.rendered = buffer->hrtf.filter;
@@ -916,9 +1002,12 @@ static void buffer_addref(void)
 
 static void buffer_set_data(void)
 {
+    Buffer *buffer = buffer_at(kernel_arg(1u));
+    buffer->last_guest_touch_ms = now_ms();
+    buffer->stream_stalled = 0;
     if (tracing()) fprintf(stderr, "recomp audio: data slot=%u bytes=%u\n",
-        (unsigned)(buffer_at(kernel_arg(1u)) - buffers), kernel_arg(3u));
-    kernel_return(3u, set_data(buffer_at(kernel_arg(1u)), kernel_arg(2u), kernel_arg(3u)));
+        (unsigned)(buffer - buffers), kernel_arg(3u));
+    kernel_return(3u, set_data(buffer, kernel_arg(2u), kernel_arg(3u)));
 }
 
 static void buffer_lock(void)
@@ -930,6 +1019,8 @@ static void buffer_lock(void)
     uint32_t flags = kernel_arg(8u);
     uint32_t first;
 
+    buffer->last_guest_touch_ms = now_ms();
+    buffer->stream_stalled = 0;
     if (size == 0u) {
         kernel_return(8u, RECOMP_DSOUND_INVALID_PARAM);
         return;
@@ -956,6 +1047,9 @@ static void buffer_play(void)
 
     uint64_t now = now_ms();
     uint32_t flags = kernel_arg(4u) & (RECOMP_DSOUND_PLAY_LOOPING | RECOMP_DSOUND_PLAY_FROMSTART);
+    buffer->last_guest_touch_ms = now;
+    buffer->stream_stalled = 0;
+    buffer->paused = 0;
     pump_buffer(buffer, now);
     int continuing = buffer->model.playing && buffer->output_model.playing &&
         !(flags & RECOMP_DSOUND_PLAY_FROMSTART);
@@ -972,6 +1066,8 @@ static void stop_buffer(Buffer *buffer, uint32_t flags)
     uint64_t now = now_ms();
     if (tracing()) fprintf(stderr, "recomp audio: stop tick=%llu slot=%u flags=%u\n",
         (unsigned long long)now, (unsigned)(buffer - buffers), flags);
+    buffer->paused = 0;
+    buffer->stream_stalled = 0;
     pump_buffer(buffer, now);
     if ((flags & 3u) == 3u && buffer->model.playing &&
         (buffer->model.play_flags & RECOMP_DSOUND_PLAY_LOOPING)) {
@@ -990,6 +1086,35 @@ static void buffer_stop(void)
     kernel_return(1u, RECOMP_DSOUND_OK);
 }
 
+#ifdef RECOMP_PDO_USA_BINDINGS
+static void buffer_pause(void)
+{
+    Buffer *buffer = buffer_at(kernel_arg(1u));
+    uint32_t pause_mode = kernel_arg(2u);
+    uint64_t now = now_ms();
+    if (tracing()) fprintf(stderr, "recomp audio: pause tick=%llu slot=%u mode=%u\n",
+        (unsigned long long)now, (unsigned)(buffer - buffers), pause_mode);
+    if (pause_mode != 0u) {
+        if (!buffer->paused && buffer->model.playing) {
+            recomp_dsound_buffer_cursor(&buffer->model, now);
+            buffer->paused = 1;
+            buffer->model.playing = 0u;
+            reset_output(buffer);
+        }
+    } else {
+        buffer->last_guest_touch_ms = now;
+        buffer->stream_stalled = 0;
+        if (buffer->paused) {
+            buffer->paused = 0;
+            buffer->model.playing = 1u;
+            buffer->model.last_ms = now;
+            reset_output(buffer);
+        }
+    }
+    kernel_return(2u, RECOMP_DSOUND_OK);
+}
+#endif
+
 static void buffer_stop_ex(void)
 {
     /* ponytail: zero timestamps cover observed callers; schedule nonzero
@@ -1004,7 +1129,11 @@ static void buffer_get_status(void)
     uint32_t status = 0u;
 
     recomp_dsound_buffer_cursor(&buffer->model, now_ms());
-    if (buffer->model.playing) {
+    if (buffer->paused) {
+        status = DSBSTATUS_PAUSED |
+            ((buffer->model.play_flags & RECOMP_DSOUND_PLAY_LOOPING)
+                 ? DSBSTATUS_LOOPING : 0u);
+    } else if (buffer->model.playing) {
         status = DSBSTATUS_PLAYING |
             ((buffer->model.play_flags & RECOMP_DSOUND_PLAY_LOOPING)
                  ? DSBSTATUS_LOOPING : 0u);
@@ -1016,11 +1145,14 @@ static void buffer_get_status(void)
 static void buffer_get_current_position(void)
 {
     Buffer *buffer = buffer_at(kernel_arg(1u));
+    uint64_t now = now_ms();
+    buffer->last_guest_touch_ms = now;
+    buffer->stream_stalled = 0;
     /* Report what the pump has sent: the game refills everything behind this
        cursor, and the pump trails the clock by up to 15 ms. Pumping here keeps
        the cursor moving when no pump thread runs (muted or no host output). */
-    recomp_dsound_buffer_cursor(&buffer->model, now_ms());
-    pump_buffer(buffer, now_ms());
+    recomp_dsound_buffer_cursor(&buffer->model, now);
+    pump_buffer(buffer, now);
     uint32_t cursor = aligned(buffer, buffer->output_model.cursor_bytes);
 
     set_u32(kernel_arg(2u), cursor);
@@ -1033,9 +1165,12 @@ static void buffer_set_current_position(void)
     Buffer *buffer = buffer_at(kernel_arg(1u));
     uint32_t position = kernel_arg(2u);
     uint32_t result = RECOMP_DSOUND_INVALID_PARAM;
+    uint64_t now = now_ms();
+    buffer->last_guest_touch_ms = now;
+    buffer->stream_stalled = 0;
     if (position < buffer->source_size && position % buffer->block_align == 0u) {
-        pump_buffer(buffer, now_ms());
-        result = recomp_dsound_buffer_set_position(&buffer->model, decoded_bytes(buffer, position), now_ms());
+        pump_buffer(buffer, now);
+        result = recomp_dsound_buffer_set_position(&buffer->model, decoded_bytes(buffer, position), now);
         if (result == RECOMP_DSOUND_OK) reset_output(buffer);
     }
     kernel_return(2u, result);
@@ -1078,6 +1213,8 @@ static void buffer_set_volume(void)
     }
     pump_buffer(buffer, now_ms());
     buffer->volume = volume - buffer->headroom;
+    recomp_audio_output_set_voice_volume((uint32_t)(buffer - buffers),
+        buffer->volume + buffer->attenuation);
     if (tracing()) fprintf(stderr, "recomp audio: volume slot=%u db100=%d\n",
         (unsigned)(buffer - buffers), buffer->volume);
     kernel_return(2u, RECOMP_DSOUND_OK);
@@ -1193,6 +1330,54 @@ static void min_distance(void)
     ok_3();
 }
 
+#ifdef RECOMP_PDO_USA_BINDINGS
+static void max_distance(void)
+{
+    Buffer *buffer = buffer_at(kernel_arg(1u));
+    float d = arg_float(2u);
+    if (isfinite(d) && d > 0.0f) buffer->max_distance = d;
+    update_3d(buffer);
+    ok_3();
+}
+
+static void voice_mode_3d(void)
+{
+    Buffer *buffer = buffer_at(kernel_arg(1u));
+    buffer->mode_3d = kernel_arg(2u);
+    update_3d(buffer);
+    ok_3();
+}
+
+static void voice_rolloff_factor(void)
+{
+    Buffer *buffer = buffer_at(kernel_arg(1u));
+    float r = arg_float(2u);
+    if (isfinite(r) && r >= 0.0f) buffer->rolloff_factor = r;
+    update_3d(buffer);
+    ok_3();
+}
+
+static void listener_rolloff(void)
+{
+    float r = arg_float(2u);
+    if (isfinite(r) && r >= 0.0f) {
+        listener_rolloff_factor = r;
+        update_all_3d();
+    }
+    ok_3();
+}
+
+static void listener_distance(void)
+{
+    float d = arg_float(2u);
+    if (isfinite(d) && d > 0.0f) {
+        listener_distance_factor = d;
+        update_all_3d();
+    }
+    ok_3();
+}
+#endif
+
 #if defined(RECOMP_DOA3_JP_BINDINGS) || defined(RECOMP_PDO_USA_BINDINGS)
 /* 4134/4928 CDirectSoundVoice_SetHeadroom: trade the old headroom for the new one. */
 static void buffer_set_headroom(void)
@@ -1202,6 +1387,8 @@ static void buffer_set_headroom(void)
     pump_buffer(buffer, now_ms());
     buffer->volume += buffer->headroom - headroom;
     buffer->headroom = headroom;
+    recomp_audio_output_set_voice_volume((uint32_t)(buffer - buffers),
+        buffer->volume + buffer->attenuation);
     kernel_return(2u, RECOMP_DSOUND_OK);
 }
 #endif
@@ -1270,6 +1457,12 @@ SERIALIZED(buffer_set_headroom)
 #endif
 #ifdef RECOMP_PDO_USA_BINDINGS
 SERIALIZED(buffer_addref)
+SERIALIZED(buffer_pause)
+SERIALIZED(max_distance)
+SERIALIZED(voice_mode_3d)
+SERIALIZED(voice_rolloff_factor)
+SERIALIZED(listener_rolloff)
+SERIALIZED(listener_distance)
 #endif
 
 RecompFunction recomp_dsound_api_lookup_manual(uint32_t guest_address)
@@ -1307,6 +1500,15 @@ RecompFunction recomp_dsound_api_lookup_manual(uint32_t guest_address)
     case BUF_SET_MIX_BINS: return mix_bins_locked;
     case BUF_PLAY: return buffer_play_locked;
     case BUF_STOP: return buffer_stop_locked;
+#ifdef RECOMP_PDO_USA_BINDINGS
+    case BUF_PAUSE: return buffer_pause_locked;
+    case BUF_SET_MAX_DISTANCE: return max_distance_locked;
+    case BUF_SET_MODE: return voice_mode_3d_locked;
+    case BUF_SET_ROLLOFF_FACTOR: return voice_rolloff_factor_locked;
+    case BUF_SET_DISTANCE_FACTOR: return ok_3_locked;
+    case DS_SET_ROLLOFF_FACTOR: return listener_rolloff_locked;
+    case DS_SET_DISTANCE_FACTOR: return listener_distance_locked;
+#endif
     case BUF_SET_BUFFER_DATA: return buffer_set_data_locked;
 #if defined(RECOMP_DOA3_JP_BINDINGS) || defined(RECOMP_PDO_USA_BINDINGS)
     case BUF_SET_HEADROOM: return buffer_set_headroom_locked;

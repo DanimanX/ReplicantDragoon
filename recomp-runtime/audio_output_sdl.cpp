@@ -7,6 +7,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -22,7 +23,7 @@ constexpr uint32_t kMinSampleRate = 1000;
 constexpr uint32_t kMaxSampleRate = 200000;
 /* Silence queued ahead of a new or starved voice so producer jitter (pump
    wakeups, game-thread hitches) is absorbed instead of heard as gaps. */
-constexpr uint32_t kPrerollMs = 50;
+constexpr uint32_t kPrerollMs = 25;
 /* The producer follows the host monotonic clock; the device follows its own
    crystal. Each voice trims its pitch by at most this much to stay level. */
 constexpr float kRateTrim = 0.01f;
@@ -36,6 +37,7 @@ struct SdlVoice {
 
 std::mutex audio_mutex;
 SDL_AudioDeviceID audio_device;
+std::atomic<bool> audio_paused{false};
 SdlVoice voices[kVoiceCount];
 bool reported_nonzero[kVoiceCount];
 bool attempted, summary_printed;
@@ -203,13 +205,45 @@ extern "C" void recomp_audio_output_reset_voice(uint32_t slot)
     }
 }
 
+extern "C" void recomp_audio_output_set_voice_volume(uint32_t slot, int32_t volume_hundredth_db)
+{
+    std::lock_guard<std::mutex> lock(audio_mutex);
+    if (slot >= kVoiceCount || !voices[slot].stream) return;
+    if (volume_hundredth_db < -10000) volume_hundredth_db = -10000;
+    if (volume_hundredth_db > 0) volume_hundredth_db = 0;
+    const float gain = volume_hundredth_db == -10000 ? 0.0f :
+        std::pow(10.0f, volume_hundredth_db / 2000.0f);
+    if (std::isfinite(gain) && gain != voices[slot].gain) {
+        voices[slot].gain = gain;
+        SDL_SetAudioStreamGain(voices[slot].stream, gain);
+    }
+}
+
+extern "C" void recomp_audio_output_set_paused(int paused)
+{
+    const bool want = paused != 0;
+    audio_paused.store(want, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(audio_mutex);
+    if (audio_device == 0) return;
+    if (want) {
+        SDL_PauseAudioDevice(audio_device);
+    } else {
+        SDL_ResumeAudioDevice(audio_device);
+    }
+}
+
+extern "C" int recomp_audio_output_is_paused(void)
+{
+    return audio_paused.load(std::memory_order_acquire) ? 1 : 0;
+}
+
 extern "C" void recomp_audio_output_submit(
     uint32_t slot, const uint8_t *pcm, uint32_t bytes,
     uint32_t sample_rate, uint32_t channels, uint32_t bits_per_sample,
     int32_t volume_hundredth_db)
 {
     recomp_audio_output_initialize();
-    if (audio_device == 0 || bytes == 0) return;
+    if (audio_device == 0 || bytes == 0 || audio_paused.load(std::memory_order_acquire)) return;
     if (slot >= kVoiceCount || !pcm || bytes > kMaxBufferBytes ||
         sample_rate < kMinSampleRate || sample_rate > kMaxSampleRate ||
         (channels != 1 && channels != 2) ||

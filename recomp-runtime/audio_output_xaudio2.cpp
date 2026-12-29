@@ -41,6 +41,7 @@ struct OutputVoice {
 };
 
 std::atomic<HRESULT> critical_error{S_OK};
+std::atomic<bool> audio_paused{false};
 
 struct EngineCallback : IXAudio2EngineCallback {
     void STDMETHODCALLTYPE OnProcessingPassStart() override {}
@@ -237,13 +238,38 @@ extern "C" void recomp_audio_output_reset_voice(uint32_t slot)
     if (slot < kVoiceCount) destroyVoice(voices[slot]);
 }
 
+extern "C" void recomp_audio_output_set_voice_volume(uint32_t slot, int32_t volume_hundredth_db)
+{
+    checkCriticalError();
+    if (slot >= kVoiceCount || !voices[slot].source) return;
+    if (volume_hundredth_db < -10000) volume_hundredth_db = -10000;
+    if (volume_hundredth_db > 0) volume_hundredth_db = 0;
+    const float gain = volume_hundredth_db == -10000 ? 0.0f :
+        std::pow(10.0f, volume_hundredth_db / 2000.0f);
+    if (std::isfinite(gain)) voices[slot].source->SetVolume(gain);
+}
+
+extern "C" void recomp_audio_output_set_paused(int paused)
+{
+    const bool want = paused != 0;
+    audio_paused.store(want, std::memory_order_release);
+    if (!engine) return;
+    if (want) engine->StopEngine();
+    else engine->StartEngine();
+}
+
+extern "C" int recomp_audio_output_is_paused(void)
+{
+    return audio_paused.load(std::memory_order_acquire) ? 1 : 0;
+}
+
 extern "C" void recomp_audio_output_submit(
     uint32_t slot, const uint8_t *pcm, uint32_t bytes,
     uint32_t sample_rate, uint32_t channels, uint32_t bits_per_sample,
     int32_t volume_hundredth_db)
 {
     recomp_audio_output_initialize();
-    if (!engine || bytes == 0 ||
+    if (!engine || bytes == 0 || audio_paused.load(std::memory_order_acquire) ||
         FAILED(critical_error.load(std::memory_order_relaxed))) return;
     if (slot >= kVoiceCount || !pcm || bytes > kMaxBufferBytes ||
         sample_rate < XAUDIO2_MIN_SAMPLE_RATE ||

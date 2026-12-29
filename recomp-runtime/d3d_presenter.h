@@ -77,6 +77,8 @@ typedef struct RecompD3dDirectionalLighting {
     bool enabled;
     bool normalize;
     bool stage_mode;
+    bool diffuse_from_vertex;
+    uint8_t specular_source; /* 0 = material, 1 = COLOR1 (diffuse), 2 = COLOR2 (specular) */
     uint32_t count;
     float normal_transforms[4][16];
     float ambient_emissive[4];
@@ -222,6 +224,8 @@ typedef struct RecompD3dPresenterDrawCommand {
     float tex_transforms[4][16];
     uint32_t tex_transform_flags[4];
     uint32_t texcoord_index[4];
+    float texgen_world_view[16];
+    float texgen_normal_view[16];
     bool has_fixed_stages;
     RecompD3dFixedStage fixed_stages[4];
     RecompD3dPixelShader pixel_shader;

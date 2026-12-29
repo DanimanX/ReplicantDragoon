@@ -191,6 +191,7 @@ bool translateVertexProgram(ShaderLang lang,
     };
 
     bool wrote_o5 = false;
+    bool wrote_back = false;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t a = tokens[i][1];
         const uint32_t b = tokens[i][2];
@@ -349,6 +350,7 @@ bool translateVertexProgram(ShaderLang lang,
                 dest = "o" + std::to_string(out);
             }
             if (out == 5u) wrote_o5 = true;
+            if (out == 7u || out == 8u) wrote_back = true;
             if (!vpWrite(s, dest, om, out_from_ilu ? "l" : "m")) return false;
         }
         s += "    }\n";
@@ -359,6 +361,10 @@ bool translateVertexProgram(ShaderLang lang,
         if (extended) {
             s += "    output.color = saturate(o3);\n";
             s += "    output.lit_specular = saturate(o4.rgb);\n";
+            if (wrote_back) {
+                s += "    output.back_color = saturate(o7);\n";
+                s += "    output.back_specular = saturate(o8.rgb);\n";
+            }
             s += "    if (fog_params.x > 3.5) { output.fog = saturate(o5.x); }\n";
             s += "    else if (fog_params.x > 0.5) {\n";
             s += std::string("        float _fd = ") + (wrote_o5 ? "abs(o5.x)" : "max(output.position.w, 0.0)") + ";\n";
@@ -383,6 +389,10 @@ bool translateVertexProgram(ShaderLang lang,
         s += "    out.program_q = float2(o9.w, o10.w);\n";
         if (extended) {
             s += "    out.lit_specular = saturate(o4.rgb);\n";
+            if (wrote_back) {
+                s += "    out.back_color = saturate(o7);\n";
+                s += "    out.back_specular = saturate(o8.rgb);\n";
+            }
             s += "    if (u.fog_params.x > 3.5) { out.fog = saturate(o5.x); }\n";
             s += "    else if (u.fog_params.x > 0.5) {\n";
             s += std::string("        float _fd = ") + (wrote_o5 ? "abs(o5.x)" : "max(out.position.w, 0.0)") + ";\n";
@@ -405,6 +415,10 @@ bool translateVertexProgram(ShaderLang lang,
         s += "    v_program_q = vec2(o9.w, o10.w);\n";
         if (extended) {
             s += "    v_lit_specular = clamp(o4.rgb, 0.0, 1.0);\n";
+            if (wrote_back) {
+                s += "    v_back_color = clamp(o7, 0.0, 1.0);\n";
+                s += "    v_back_specular = clamp(o8.rgb, 0.0, 1.0);\n";
+            }
             s += "    if (u.fog_params.x > 3.5) { v_fog = clamp(o5.x, 0.0, 1.0); }\n";
             s += "    else if (u.fog_params.x > 0.5) {\n";
             s += std::string("        float _fd = ") + (wrote_o5 ? "abs(o5.x)" : "max(gl_Position.w, 0.0)") + ";\n";
@@ -521,7 +535,9 @@ std::string psRgbInput(ShaderLang lang, uint32_t byte_val, int stage_idx,
     const std::string swiz = alpha_chan ? (r + ".aaa") : (r + ".rgb");
     if (is_final) {
         // Final combiner inputs support UNSIGNED_IDENTITY (0) and UNSIGNED_INVERT (1).
+        // Preserve unclamped fc_sum (0x0E) when the final combiner's clamp_sum flag is clear.
         if (mapping == 1u) return "(" + splat3(lang, "1.0") + " - " + clamp01(lang, swiz) + ")";
+        if (reg == 0x0Eu) return "max(" + swiz + ", " + splat3(lang, "0.0") + ")";
         return clamp01(lang, swiz);
     }
     return psApplyInputMapping(lang, mapping, swiz, true);
@@ -573,7 +589,7 @@ std::string psDotMapVec3(ShaderLang lang, const std::string &rgb, uint32_t map)
     }
 }
 
-bool translatePixelProgram(ShaderLang lang, const RecompD3dPixelShader &ps, std::string &body)
+bool translatePixelProgram(ShaderLang lang, const RecompD3dPixelShader &ps, std::string &body, bool two_sided)
 {
     body.clear();
     if (!ps.enabled) return false;
@@ -585,6 +601,9 @@ bool translatePixelProgram(ShaderLang lang, const RecompD3dPixelShader &ps, std:
     const std::string tc_prefix = (lang == ShaderLang::GLSL) ? "v_tc" : (lang == ShaderLang::MSL) ? "in.tc" : "input.tc";
     const std::string col_in = (lang == ShaderLang::GLSL) ? "v_color" : (lang == ShaderLang::MSL) ? "in.color" : "input.color";
     const std::string spec_in = (lang == ShaderLang::GLSL) ? "v_lit_specular" : (lang == ShaderLang::MSL) ? "in.lit_specular" : "input.lit_specular";
+    const std::string back_col_in = (lang == ShaderLang::GLSL) ? "v_back_color" : (lang == ShaderLang::MSL) ? "in.back_color" : "input.back_color";
+    const std::string back_spec_in = (lang == ShaderLang::GLSL) ? "v_back_specular" : (lang == ShaderLang::MSL) ? "in.back_specular" : "input.back_specular";
+    const std::string front_expr = (lang == ShaderLang::GLSL) ? "gl_FrontFacing" : "front_facing";
     const std::string fog_in = (lang == ShaderLang::GLSL) ? "v_fog" : (lang == ShaderLang::MSL) ? "in.fog" : "input.fog";
     const std::string fog_col = (lang == ShaderLang::HLSL) ? "fog_color.rgb" : "u.fog_color.rgb";
 
@@ -592,8 +611,13 @@ bool translatePixelProgram(ShaderLang lang, const RecompD3dPixelShader &ps, std:
     std::string s;
     s.reserve(4096);
     s += "    " + v4 + " ps_zero = " + z4 + ";\n";
-    s += "    " + v4 + " ps_v0 = " + col_in + ";\n";
-    s += "    " + v4 + " ps_v1 = " + v4 + "(" + spec_in + ", 1.0);\n";
+    if (two_sided) {
+        s += "    " + v4 + " ps_v0 = (" + front_expr + ") ? " + col_in + " : " + back_col_in + ";\n";
+        s += "    " + v4 + " ps_v1 = " + v4 + "((" + front_expr + ") ? " + spec_in + " : " + back_spec_in + ", 1.0);\n";
+    } else {
+        s += "    " + v4 + " ps_v0 = " + col_in + ";\n";
+        s += "    " + v4 + " ps_v1 = " + v4 + "(" + spec_in + ", 1.0);\n";
+    }
     s += "    " + v4 + " ps_fog = " + v4 + "(" + fog_col + ", " + fog_in + ");\n";
     s += "    " + v4 + " t0 = " + z4 + ", t1 = " + z4 + ", t2 = " + z4 + ", t3 = " + z4 + ";\n";
     s += "    float dot_s0 = 0.0, dot_s1 = 0.0, dot_s2 = 0.0, dot_s3 = 0.0;\n";
@@ -624,8 +648,24 @@ bool translatePixelProgram(ShaderLang lang, const RecompD3dPixelShader &ps, std:
             break;
         case 0x01u: // PROJECT2D
         case 0x02u: // PROJECT3D (2D fallback)
-            s += "    " + tdst + " = " + sampleStageExpr(lang, st, tc + ".xy * " + inv_w) + ";\n";
+        {
+            static const char *const kBoundComp[4] = {"ef.tex_bound.x", "ef.tex_bound.y", "ef.tex_bound.z", "ef.tex_bound.w"};
+            static const char *const kScaleComp[4] = {"ef.tex_scale_01.xy", "ef.tex_scale_01.zw", "ef.tex_scale_23.xy", "ef.tex_scale_23.zw"};
+            s += "    {\n";
+            s += "        " + v4 + " _ts = " + sampleStageExpr(lang, st, tc + ".xy * " + inv_w) + ";\n";
+            s += "        if (" + std::string(kBoundComp[st]) + " > 1.5) {\n";
+            s += "            " + v2 + " _suv = (" + tc + ".xy * " + inv_w + ") * " + std::string(kScaleComp[st]) + ";\n";
+            s += "            float _sz = " + tc + ".z * " + inv_w + ";\n";
+            s += "            float _pz = (_sz > 1.5) ? (_sz / 16777215.0) : _sz;\n";
+            s += "            bool _in_map = (" + tc + ".w > 0.0 && _suv.x >= 0.0 && _suv.x <= 1.0 && _suv.y >= 0.0 && _suv.y <= 1.0 && _pz > 0.0 && _pz <= 1.0);\n";
+            s += "            float _lit = _in_map ? ((_pz - 0.002 <= _ts.r) ? 1.0 : 0.0) : 1.0;\n";
+            s += "            " + tdst + " = " + splat4(lang, "_lit") + ";\n";
+            s += "        } else {\n";
+            s += "            " + tdst + " = _ts;\n";
+            s += "        }\n";
+            s += "    }\n";
             break;
+        }
         case 0x03u: // CUBEMAP (2D spherical/hemisphere projection fallback for 2D textures)
             s += "    {\n";
             s += "        " + v3 + " _d = normalize(" + tc + ".xyz + " + v3 + "(0.0, 0.0, 1e-6));\n";
@@ -902,6 +942,24 @@ bool recomp_d3d_vertex_program_glsl_source_ex(
     return translateVertexProgram(ShaderLang::GLSL, tokens, count, attrs, emit_point_size, body);
 }
 
+bool recomp_d3d_vertex_program_uses_back_color(
+    const uint32_t (*tokens)[4], uint32_t count)
+{
+    if (!tokens || !count || count > 136u) return false;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t a = tokens[i][1];
+        const uint32_t c = tokens[i][3];
+        const uint32_t mac = (a >> 21u) & 15u;
+        const uint32_t ilu = (a >> 25u) & 7u;
+        const uint32_t om = (c >> 12u) & 15u;
+        const uint32_t out = (c >> 3u) & 255u;
+        const bool out_from_ilu = (c & 4u) != 0u;
+        const bool out_active = om && (out_from_ilu ? (ilu != 0u) : (mac != 0u && mac != 13u));
+        if (out_active && (out == 7u || out == 8u)) return true;
+    }
+    return false;
+}
+
 uint64_t recomp_d3d_program_attrs_hash(const RecompD3dProgramAttr attrs[16])
 {
     uint64_t h = 0xcbf29ce484222325ull;
@@ -937,19 +995,19 @@ uint64_t recomp_d3d_pixel_shader_hash(const RecompD3dPixelShader &ps)
 }
 
 bool recomp_d3d_pixel_program_glsl_source(
-    const RecompD3dPixelShader &ps, std::string &body)
+    const RecompD3dPixelShader &ps, std::string &body, bool two_sided)
 {
-    return translatePixelProgram(ShaderLang::GLSL, ps, body);
+    return translatePixelProgram(ShaderLang::GLSL, ps, body, two_sided);
 }
 
 bool recomp_d3d_pixel_program_msl_source(
-    const RecompD3dPixelShader &ps, std::string &body)
+    const RecompD3dPixelShader &ps, std::string &body, bool two_sided)
 {
-    return translatePixelProgram(ShaderLang::MSL, ps, body);
+    return translatePixelProgram(ShaderLang::MSL, ps, body, two_sided);
 }
 
 bool recomp_d3d_pixel_program_hlsl_source(
-    const RecompD3dPixelShader &ps, std::string &body)
+    const RecompD3dPixelShader &ps, std::string &body, bool two_sided)
 {
-    return translatePixelProgram(ShaderLang::HLSL, ps, body);
+    return translatePixelProgram(ShaderLang::HLSL, ps, body, two_sided);
 }

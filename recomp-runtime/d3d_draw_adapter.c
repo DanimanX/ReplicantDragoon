@@ -741,7 +741,7 @@ static void attach_extra_texture(uint32_t stage, RecompD3dStageTexture *out)
     const uint8_t *bytes;
     uint32_t byte_count;
 
-    if (desc == NULL || desc->data == 0u || desc->depth) {
+    if (desc == NULL || desc->data == 0u) {
         out->has_texture = false;
         return;
     }
@@ -751,6 +751,13 @@ static void attach_extra_texture(uint32_t stage, RecompD3dStageTexture *out)
     if (bytes != NULL) {
         memcpy(&out->address_u, bytes, sizeof out->address_u);
         memcpy(&out->address_v, bytes + 4u, sizeof out->address_v);
+    }
+    if (desc->depth) {
+        /* Host-owned depth shadow map (e.g. PDO 512x512 D24S8 at 0x024F0000). */
+        if (desc->width > 0u && desc->height > 0u) {
+            out->has_texture = true;
+        }
+        return;
     }
     if (!swizzled_byte_count(desc, &byte_count)) {
         /* Keep has_texture=true only for non-depth offscreen render targets. */
@@ -904,6 +911,7 @@ static void attach_pdo_fixed_stages_and_uv(
 {
     if (!draw->program_count && !pretransformed) {
         bool any_uv = false;
+        bool any_texgen = false;
         for (uint32_t st = 0u; st < 4u; ++st) {
             const uint8_t *tf_b = guest_span(DOA3_TEXTURE_TRANSFORM_FLAGS + st * 0x80u, 4u);
             const uint8_t *tci_b = guest_span(DOA3_TEXCOORD_INDEX + st * 0x80u, 4u);
@@ -931,10 +939,32 @@ static void attach_pdo_fixed_stages_and_uv(
                     }
                 }
             }
-            if ((tci & 0xffffu) != st || (tci & 0xffff0000u) != 0u) {
+            if ((tci & 0xffff0000u) != 0u) {
+                any_uv = true;
+                any_texgen = true;
+            } else if ((tci & 0xffffu) != st) {
                 any_uv = true;
             }
             memcpy(draw->tex_transforms[st], m, sizeof m);
+        }
+        if (any_texgen) {
+            static const float kIdentity[16] = {
+                1.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 1.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 1.0f, 0.0f,
+                0.0f, 0.0f, 0.0f, 1.0f,
+            };
+            float world[16], view[16];
+            if (read_transform(device, D3D_TRANSFORM_WORLD, world) &&
+                read_transform(device, D3D_TRANSFORM_VIEW, view)) {
+                multiply_transform(world, view, draw->texgen_world_view);
+                if (!recomp_d3d_normal_transform(draw->texgen_world_view, draw->texgen_normal_view)) {
+                    memcpy(draw->texgen_normal_view, draw->texgen_world_view, sizeof kIdentity);
+                }
+            } else {
+                memcpy(draw->texgen_world_view, kIdentity, sizeof kIdentity);
+                memcpy(draw->texgen_normal_view, kIdentity, sizeof kIdentity);
+            }
         }
         draw->has_tex_transforms = any_uv;
     }
@@ -961,6 +991,11 @@ static void attach_pdo_fixed_stages_and_uv(
             draw->fixed_stages[st].alpha_arg2 = vals[5];
             if (st > 0u && vals[0] != 1u) needs_stages = true;
             if (st == 0u && (vals[0] > 4u || vals[3] > 4u ||
+                             vals[0] == 1u ||
+                             (vals[0] == 2u && vals[1] != 2u) ||
+                             (vals[0] == 3u && vals[2] != 2u) ||
+                             (vals[3] == 2u && vals[4] != 2u) ||
+                             (vals[3] == 3u && vals[5] != 2u) ||
                              vals[1] == 3u || vals[2] == 3u ||
                              vals[4] == 3u || vals[5] == 3u ||
                              draw->program_count > 0u)) {
@@ -2931,11 +2966,28 @@ static void attach_doa3_fog(uint32_t device, const RecompD3dVertexLayout *layout
     if (!*recomp_memory_u32(DOA3_FOG_ENABLE)) {
 #ifdef RECOMP_PDO_USA_BINDINGS
         if (draw->pixel_shader.enabled) {
-            /* Keep fog color populated in case a pixel shader reads PS_REGISTER_FOG. */
-            draw->fog = fog;
+            /* Keep fog color populated in case a pixel shader reads PS_REGISTER_FOG.
+               On Xbox NV2A (XDK 4928 0x002B770F), FOGENABLE=0 leaves the hardware
+               fog table parameters intact so custom pixel shaders that explicitly
+               reference PS_REGISTER_FOG (reg 3) in their final combiner still
+               receive table fog from oFog / clip.w. */
+            const uint32_t abcd = draw->pixel_shader.final_abcd;
+            const uint32_t efg = draw->pixel_shader.final_efg;
+            const bool ps_uses_fog =
+                ((abcd >> 24u) & 0xfu) == 3u || ((abcd >> 16u) & 0xfu) == 3u ||
+                ((abcd >> 8u) & 0xfu) == 3u || (abcd & 0xfu) == 3u ||
+                ((efg >> 24u) & 0xfu) == 3u || ((efg >> 16u) & 0xfu) == 3u ||
+                ((efg >> 8u) & 0xfu) == 3u;
+            if (!ps_uses_fog) {
+                draw->fog = fog;
+                return;
+            }
+        } else {
+            return;
         }
-#endif
+#else
         return;
+#endif
     }
     const uint32_t table = *recomp_memory_u32(DOA3_FOG_ENABLE + 4u);
     const uint32_t words[3] = {*recomp_memory_u32(DOA3_FOG_ENABLE + 8u),
@@ -2992,8 +3044,10 @@ static void attach_doa3_lighting(uint32_t device, const RecompD3dVertexLayout *l
 {
     if (draw->program_count || layout->pretransformed ||
         layout->normal_offset == RECOMP_D3D_FVF_ABSENT ||
+#ifndef RECOMP_PDO_USA_BINDINGS
         layout->diffuse_offset != RECOMP_D3D_FVF_ABSENT ||
         layout->specular_offset != RECOMP_D3D_FVF_ABSENT ||
+#endif
         !*recomp_memory_u32(DOA3_LIGHTING) || *recomp_memory_u32(DOA3_TWO_SIDED_LIGHTING)) return;
     /* Stage 0 ops SELECTARG1 (2), SELECTARG2 (3), MODULATE (4) over TEXTURE (2),
        DIFFUSE (0) and CURRENT (1), which is diffuse on stage 0. Bayman's untextured
@@ -3036,25 +3090,63 @@ static void attach_doa3_lighting(uint32_t device, const RecompD3dVertexLayout *l
         result.material_diffuse[c] = m[c];
     }
     result.material_diffuse[3] = m[3];
-    for (uint32_t light = *recomp_memory_u32(device + DOA3_DEVICE_LIGHTS); light; ++result.count) {
+#ifdef RECOMP_PDO_USA_BINDINGS
+    /* Xbox D3D8 4928: +0x0C COLORVERTEX, +0x10 SPECULARMATERIALSOURCE, +0x14 DIFFUSEMATERIALSOURCE. */
+    if (*recomp_memory_u32(DOA3_LIGHTING + 0x0cu) != 0u) {
+        if (layout->diffuse_offset != RECOMP_D3D_FVF_ABSENT &&
+            *recomp_memory_u32(DOA3_LIGHTING + 0x14u) == 1u) {
+            result.diffuse_from_vertex = true;
+        }
+        const uint32_t spec_src = *recomp_memory_u32(DOA3_LIGHTING + 0x10u);
+        if (spec_src == 2u && layout->specular_offset != RECOMP_D3D_FVF_ABSENT) {
+            result.specular_source = 2u;
+        } else if (spec_src == 1u && layout->diffuse_offset != RECOMP_D3D_FVF_ABSENT) {
+            result.specular_source = 1u;
+        }
+    }
+#endif
+    for (uint32_t light = *recomp_memory_u32(device + DOA3_DEVICE_LIGHTS); light; ) {
         const float *l = (const float *)(const void *)guest_span(light, 0x90u);
-        if (!l || result.count == 8u) return;
+        if (!l) return;
+        const uint32_t next_light = ((const uint32_t *)l)[0x23];
+        if (result.count == 8u) {
+#ifdef RECOMP_PDO_USA_BINDINGS
+            break;
+#else
+            return;
+#endif
+        }
         const uint32_t type = ((const uint32_t *)l)[0], i = result.count;
-        if (type != 1u && type != 3u) return;
+        if (type != 1u && type != 3u) {
+#ifdef RECOMP_PDO_USA_BINDINGS
+            /* Approximate spot lights (type=2) as attenuated point lights rather than
+               aborting all scene lighting. */
+            if (type != 2u) { light = next_light; continue; }
+#else
+            return;
+#endif
+        }
         for (uint32_t k = 1u; k < 24u; ++k) if (!isfinite(l[k])) return;
         float length = sqrtf(l[16] * l[16] + l[17] * l[17] + l[18] * l[18]);
-        if (type == 3u && !(length > 0.0f)) return;
+        if (type == 3u && !(length > 0.0f)) {
+#ifdef RECOMP_PDO_USA_BINDINGS
+            light = next_light; continue;
+#else
+            return;
+#endif
+        }
         for (uint32_t c = 0u; c < 3u; ++c) {
             result.colors[i][c] = l[1u + c];
-            result.specular[i][c] = l[5u + c] * m[8u + c];
+            result.specular[i][c] = result.specular_source != 0u ? l[5u + c] : (l[5u + c] * m[8u + c]);
             result.ambient[i][c] = l[9u + c] * m[4u + c];
             result.positions[i][c] = l[13u + c];
             if (type == 3u) result.directions[i][c] = -l[16u + c] / length;
             result.attenuation[i][c] = l[21u + c];
         }
-        result.positions[i][3] = type == 1u;
+        result.positions[i][3] = (type != 3u);
         result.attenuation[i][3] = l[19];
-        light = ((const uint32_t *)l)[0x23];
+        ++result.count;
+        light = next_light;
     }
     for (uint32_t i = 0u; i <= layout->blend_weight_count; ++i) {
         if (!read_transform(device, D3D_TRANSFORM_WORLD + i, result.world_transforms[i])) return;
@@ -3066,11 +3158,23 @@ static void attach_doa3_lighting(uint32_t device, const RecompD3dVertexLayout *l
     /* LOCALVIEWER is off in DOA3: the viewer direction is eye-space -Z in world space. */
     float view[16];
     if (*recomp_memory_u32(DOA3_LIGHTING + 4u)) {
+#ifndef RECOMP_PDO_USA_BINDINGS
         if (*recomp_memory_u32(DOA3_LIGHTING + 8u) || !read_transform(device, D3D_TRANSFORM_VIEW, view)) return;
-        float length = sqrtf(view[2] * view[2] + view[6] * view[6] + view[10] * view[10]);
-        if (!(length > 0.0f)) return;
-        for (uint32_t c = 0u; c < 3u; ++c) result.view[c] = -view[2u + 4u * c] / length;
-        result.view[3] = m[16] > 0.0f ? m[16] : 1e-6f;
+#else
+        if (read_transform(device, D3D_TRANSFORM_VIEW, view))
+#endif
+        {
+            float length = sqrtf(view[2] * view[2] + view[6] * view[6] + view[10] * view[10]);
+            if (length > 0.0f) {
+                for (uint32_t c = 0u; c < 3u; ++c) result.view[c] = -view[2u + 4u * c] / length;
+#ifdef RECOMP_PDO_USA_BINDINGS
+                /* In Direct3D 8 / Xbox NV2A, Material.Power == 0 disables specular highlight. */
+                result.view[3] = m[16] > 0.0f ? m[16] : 0.0f;
+#else
+                result.view[3] = m[16] > 0.0f ? m[16] : 1e-6f;
+#endif
+            }
+        }
     }
     result.normalize = recomp_d3d_render_state_adapter_model()->normalize_normals != 0;
     result.stage_mode = true;
@@ -3338,6 +3442,10 @@ static void submit_doa3_draw(uint32_t primitive, uint32_t count,
     /* A hidden frame drops every draw and saves none of their state, so it
        need not build one. Counted as submitted, as the frame adapter would. */
     if (recomp_d3d_frame_adapter_gpu_work_suppressed()) { ++draw_submitted; return; }
+#ifdef RECOMP_PDO_USA_BINDINGS
+    /* Xbox D3D8 D3DPT_POLYGON (10) is a convex polygon identical to TRIANGLEFAN (7). */
+    if (primitive == 10u) primitive = RECOMP_D3D_PT_TRIANGLEFAN;
+#endif
     uint32_t device = *recomp_memory_u32(D3D_DEVICE_GLOBAL);
 #ifdef RECOMP_PDO_USA_BINDINGS
     /* Clear D3DCREATE_PUREDEVICE (bit 0x10 at device+8) so D3D8 4928 keeps

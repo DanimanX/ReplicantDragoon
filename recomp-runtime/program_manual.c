@@ -434,7 +434,6 @@ static RecompFunction recomp_pdo_usa_lookup_manual(uint32_t guest_address)
     case 0x002c24dau: /* Buffer SetFilter */
     case 0x002c24f6u: /* Buffer SetLFO */
     case 0x002c2512u: /* Buffer SetEG */
-    case 0x002c25beu: /* Buffer Pause */
     case 0x002c2682u: /* Stream SetVolume */
     case 0x002c2687u: /* Stream SetFilter */
     case 0x002c268cu: /* Stream SetLFO */
@@ -446,11 +445,7 @@ static RecompFunction recomp_pdo_usa_lookup_manual(uint32_t guest_address)
         return pdo_ds_ret_ok_2;
     case 0x002c37d2u: /* Buffer SetAllParameters */
     case 0x002c384bu: /* Buffer SetConeOutsideVolume */
-    case 0x002c386bu: /* Buffer SetMaxDistance */
-    case 0x002c38b3u: /* Buffer SetMode */
-    case 0x002c393du: /* Buffer SetDistanceFactor */
     case 0x002c3961u: /* Buffer SetDopplerFactor */
-    case 0x002c3985u: /* Buffer SetRolloffFactor */
     case 0x002c39a9u: /* Buffer SetI3DL2Source */
     case 0x002c39ceu: /* Stream SetAllParameters */
     case 0x002c3a01u: /* Stream SetConeOutsideVolume */
@@ -462,9 +457,7 @@ static RecompFunction recomp_pdo_usa_lookup_manual(uint32_t guest_address)
     case 0x002c3abdu: /* Stream SetRolloffFactor */
     case 0x002c3ad5u: /* Stream SetI3DL2Source */
     case 0x002c43bdu: /* DS8 SetAllParameters */
-    case 0x002c43ddu: /* DS8 SetDistanceFactor */
     case 0x002c4401u: /* DS8 SetDopplerFactor */
-    case 0x002c44a4u: /* DS8 SetRolloffFactor */
         return pdo_ds_ret_ok_3;
     case 0x002c37f2u: /* Buffer SetConeAngles */
     case 0x002c39d3u: /* Stream SetConeAngles */

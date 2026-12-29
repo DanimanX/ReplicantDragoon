@@ -354,12 +354,6 @@ bool recomp_d3d_frame_adapter_target(RecompD3dPresenterTarget *target)
     target->offscreen = color != back;
     target->no_depth = depth == 0u;
     target->custom_depth = depth != 0u && depth != default_depth;
-    if (target->offscreen &&
-        (!recomp_d3d_texture_adapter_describe(color, &target->color) ||
-         target->color.data == 0u || !target->color.render_target ||
-         target->color.depth)) {
-        goto reject;
-    }
     if (target->custom_depth) {
         RecompD3dTextureDesc original = {0};
 
@@ -376,6 +370,28 @@ bool recomp_d3d_frame_adapter_target(RecompD3dPresenterTarget *target)
             original.linear == target->depth.linear &&
             original.pitch == target->depth.pitch) {
             target->custom_depth = false;
+        }
+    }
+    if (target->offscreen) {
+        const bool color_ok = recomp_d3d_texture_adapter_describe(color, &target->color) &&
+            target->color.data != 0u && target->color.render_target && !target->color.depth;
+        if (!color_ok) {
+#ifdef RECOMP_PDO_USA_BINDINGS
+            /* PDO renders its 512x512 dragon shadow map depth-only with a null-data
+               color surface (0x004EB1D4) and a custom D24S8 depth target (0x024F0000).
+               Pair it with a host-side dummy color target keyed by depth.data so the
+               depth buffer renders and can be sampled on Stage 1. */
+            if (target->custom_depth && target->depth.data != 0u &&
+                target->depth.width > 0u && target->depth.height > 0u &&
+                target->color.data == 0u) {
+                target->color = target->depth;
+                target->color.render_target = true;
+                target->color.depth = false;
+                target->color.format_byte = RECOMP_D3D_TEXTURE_FORMAT_LIN_A8R8G8B8;
+                return true;
+            }
+#endif
+            goto reject;
         }
     }
     return true;

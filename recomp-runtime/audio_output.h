@@ -15,6 +15,9 @@ extern "C" {
 void recomp_audio_output_initialize(void);
 void recomp_audio_output_shutdown(void);
 void recomp_audio_output_reset_voice(uint32_t slot);
+void recomp_audio_output_set_voice_volume(uint32_t slot, int32_t volume_hundredth_db);
+void recomp_audio_output_set_paused(int paused);
+int recomp_audio_output_is_paused(void);
 /* Nonzero while a device is open. */
 int recomp_audio_output_enabled(void);
 
