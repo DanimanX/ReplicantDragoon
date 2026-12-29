@@ -38,6 +38,8 @@ enum {
     RECOMP_D3D_TEXTURE_FORMAT_LIN_R5G6B5 = 0x11u,
     RECOMP_D3D_TEXTURE_FORMAT_LIN_A8R8G8B8 = 0x12u,
     RECOMP_D3D_TEXTURE_FORMAT_LIN_L8 = 0x13u,
+    RECOMP_D3D_TEXTURE_FORMAT_LIN_R8B8 = 0x16u,
+    RECOMP_D3D_TEXTURE_FORMAT_LIN_G8B8 = 0x17u,
     RECOMP_D3D_TEXTURE_FORMAT_A8 = 0x19u,
     RECOMP_D3D_TEXTURE_FORMAT_A8L8 = 0x1au,
     RECOMP_D3D_TEXTURE_FORMAT_LIN_AL8 = 0x1bu,
@@ -46,8 +48,26 @@ enum {
     RECOMP_D3D_TEXTURE_FORMAT_LIN_X8R8G8B8 = 0x1eu,
     RECOMP_D3D_TEXTURE_FORMAT_LIN_A8 = 0x1fu,
     RECOMP_D3D_TEXTURE_FORMAT_LIN_A8L8 = 0x20u,
+    RECOMP_D3D_TEXTURE_FORMAT_YUY2 = 0x24u,
+    RECOMP_D3D_TEXTURE_FORMAT_UYVY = 0x25u,
+    RECOMP_D3D_TEXTURE_FORMAT_L6V5U5 = 0x27u,
     RECOMP_D3D_TEXTURE_FORMAT_V8U8 = 0x28u,
+    RECOMP_D3D_TEXTURE_FORMAT_R8B8 = 0x29u,
+    RECOMP_D3D_TEXTURE_FORMAT_D24S8 = 0x2au,
+    RECOMP_D3D_TEXTURE_FORMAT_D16 = 0x2cu,
+    RECOMP_D3D_TEXTURE_FORMAT_LIN_D24S8 = 0x2eu,
+    RECOMP_D3D_TEXTURE_FORMAT_LIN_D16 = 0x30u,
+    RECOMP_D3D_TEXTURE_FORMAT_L16 = 0x32u,
+    RECOMP_D3D_TEXTURE_FORMAT_V16U16 = 0x33u,
+    RECOMP_D3D_TEXTURE_FORMAT_LIN_L16 = 0x35u,
+    RECOMP_D3D_TEXTURE_FORMAT_LIN_V16U16 = 0x36u,
+    RECOMP_D3D_TEXTURE_FORMAT_LIN_L6V5U5 = 0x37u,
     RECOMP_D3D_TEXTURE_FORMAT_A8B8G8R8 = 0x3au,
+    RECOMP_D3D_TEXTURE_FORMAT_B8G8R8A8 = 0x3bu,
+    RECOMP_D3D_TEXTURE_FORMAT_R8G8B8A8 = 0x3cu,
+    RECOMP_D3D_TEXTURE_FORMAT_LIN_A8B8G8R8 = 0x3fu,
+    RECOMP_D3D_TEXTURE_FORMAT_LIN_B8G8R8A8 = 0x40u,
+    RECOMP_D3D_TEXTURE_FORMAT_LIN_R8G8B8A8 = 0x41u,
 };
 
 /* One decoded D3DResource. The guest stores dimensions two different ways
@@ -58,6 +78,7 @@ typedef struct RecompD3dTextureDesc {
     bool render_target;
     bool depth;
     bool linear;
+    bool cubemap;
     uint32_t width;
     uint32_t height;
     uint32_t pitch;
@@ -103,6 +124,9 @@ bool recomp_d3d_texture_describe(
     RecompD3dTextureDesc *out);
 uint32_t recomp_d3d_texture_compressed_mip_span(
     const RecompD3dTextureDesc *desc);
+uint32_t recomp_d3d_texture_swizzled_mip_span(
+    const RecompD3dTextureDesc *desc,
+    uint32_t bytes_per_texel);
 void recomp_d3d_texture_census_record(
     RecompD3dTextureCensus *census,
     const RecompD3dTextureDesc *desc,

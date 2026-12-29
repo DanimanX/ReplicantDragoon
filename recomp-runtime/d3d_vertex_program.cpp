@@ -656,9 +656,11 @@ bool translatePixelProgram(ShaderLang lang, const RecompD3dPixelShader &ps, std:
             s += "        if (" + std::string(kBoundComp[st]) + " > 1.5) {\n";
             s += "            " + v2 + " _suv = (" + tc + ".xy * " + inv_w + ") * " + std::string(kScaleComp[st]) + ";\n";
             s += "            float _sz = " + tc + ".z * " + inv_w + ";\n";
-            s += "            float _pz = (_sz > 1.5) ? (_sz / 16777215.0) : _sz;\n";
+            s += "            float _dmax = (" + std::string(kBoundComp[st]) + " > 2.5) ? 65535.0 : 16777215.0;\n";
+            s += "            float _dbias = (" + std::string(kBoundComp[st]) + " > 2.5) ? 0.004 : 0.002;\n";
+            s += "            float _pz = (_sz > 1.5) ? (_sz / _dmax) : _sz;\n";
             s += "            bool _in_map = (" + tc + ".w > 0.0 && _suv.x >= 0.0 && _suv.x <= 1.0 && _suv.y >= 0.0 && _suv.y <= 1.0 && _pz > 0.0 && _pz <= 1.0);\n";
-            s += "            float _lit = _in_map ? ((_pz - 0.002 <= _ts.r) ? 1.0 : 0.0) : 1.0;\n";
+            s += "            float _lit = _in_map ? ((_pz - _dbias <= _ts.r) ? 1.0 : 0.0) : 1.0;\n";
             s += "            " + tdst + " = " + splat4(lang, "_lit") + ";\n";
             s += "        } else {\n";
             s += "            " + tdst + " = _ts;\n";
@@ -688,7 +690,7 @@ bool translatePixelProgram(ShaderLang lang, const RecompD3dPixelShader &ps, std:
         case 0x06u: // BUMPENVMAP
         case 0x07u: // BUMPENVMAPLUM
             s += "    {\n";
-            s += "        " + v2 + " _b = " + tprev + ".rg * 2.0 - " + splat2(lang, "1.0") + ";\n";
+            s += "        " + v2 + " _b = clamp((" + tprev + ".rg * 255.0 - " + splat2(lang, "128.0") + ") / 127.0, " + splat2(lang, "-1.0") + ", " + splat2(lang, "1.0") + ");\n";
             s += "        " + v4 + " _bm = ef.bump_mat[" + std::to_string(st) + "];\n";
             s += "        " + v2 + " _buv = " + tc + ".xy * " + inv_w + " + " + v2 + "(dot(_b, _bm.xy), dot(_b, _bm.zw));\n";
             s += "        " + tdst + " = " + sampleStageExpr(lang, st, "_buv") + ";\n";
@@ -737,6 +739,10 @@ bool translatePixelProgram(ShaderLang lang, const RecompD3dPixelShader &ps, std:
             s += "    " + tdst + " = " + sampleStageExpr(lang, st, tc + ".xy * " + inv_w) + ";\n";
             break;
         }
+        if (mode != 0x00u && mode != 0x04u && mode != 0x05u) {
+            static const char *const kBoundComp[4] = {"ef.tex_bound.x", "ef.tex_bound.y", "ef.tex_bound.z", "ef.tex_bound.w"};
+            s += "    if (ef.ff_alpha[" + std::to_string(st) + "].w > 0.5 && " + std::string(kBoundComp[st]) + " > 0.5 && " + tdst + ".a < (0.5 / 255.0)) " + discard_stmt + "\n";
+        }
     }
 
     // NV2A aliases r0 = t0 on entry to combiner stage 0.
@@ -745,8 +751,10 @@ bool translatePixelProgram(ShaderLang lang, const RecompD3dPixelShader &ps, std:
 
     uint32_t stage_count = ps.combiner_count & 0x0fu;
     if (stage_count > 8u) stage_count = 8u;
-    const bool unique_c0 = (ps.combiner_count & 0x00000100u) != 0u;
-    const bool unique_c1 = (ps.combiner_count & 0x00001000u) != 0u;
+    // Xbox D3D8 PS_COMBINERCOUNT: bit 8 = MUX_MSB, bit 12 = UNIQUE_C0, bit 16 = UNIQUE_C1.
+    const bool mux_msb = (ps.combiner_count & 0x00000100u) != 0u;
+    const bool unique_c0 = (ps.combiner_count & 0x00001000u) != 0u;
+    const bool unique_c1 = (ps.combiner_count & 0x00010000u) != 0u;
 
     for (uint32_t i = 0u; i < stage_count; ++i) {
         const uint32_t rgb_in = ps.rgb_inputs[i];
@@ -773,7 +781,15 @@ bool translatePixelProgram(ShaderLang lang, const RecompD3dPixelShader &ps, std:
         const uint32_t a_scale = (alpha_out >> 16u) & 3u;
 
         s += "    {\n";
-        s += "        bool _mux = (r0.a >= 0.5);\n";
+        if (mux_msb) {
+            s += "        bool _mux = (r0.a >= 0.5);\n";
+        } else if (lang == ShaderLang::HLSL) {
+            s += "        bool _mux = (fmod(floor(saturate(r0.a) * 255.0 + 0.5), 2.0) >= 0.5);\n";
+        } else if (lang == ShaderLang::MSL) {
+            s += "        bool _mux = (fmod(floor(saturate(r0.a) * 255.0 + 0.5), 2.0) >= 0.5);\n";
+        } else {
+            s += "        bool _mux = (mod(floor(clamp(r0.a, 0.0, 1.0) * 255.0 + 0.5), 2.0) >= 0.5);\n";
+        }
         // RGB portion
         if (rgb_ab_dst || rgb_cd_dst || rgb_sum_dst) {
             const std::string ra = psRgbInput(lang, (rgb_in >> 24u) & 0xffu, static_cast<int>(i), unique_c0, unique_c1, false);

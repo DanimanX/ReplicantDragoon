@@ -61,7 +61,7 @@ constexpr uint32_t kLightingUniformFloats = kHeaderUniformFloats;
 constexpr uint32_t kTransformUniformFloats = 580u;
 constexpr uint32_t kProgramConstantFloats = 192u * 4u;
 constexpr uint32_t kTexTransformFloats = 104u;
-constexpr uint32_t kExtraFragmentFloats = 148u;
+constexpr uint32_t kExtraFragmentFloats = 164u;
 constexpr uint32_t kNoProgramConstants = UINT32_MAX;
 
 constexpr uint32_t kBootDrawFvfs[] = {
@@ -137,6 +137,7 @@ struct ExtraFragmentUniforms {
     float4 bump_lum[4];
     float4 ff_color[4];
     float4 ff_alpha[4];
+    float4 ff_extra[4];
 };
 
 // Modern water, as in the D3D11 presenter: eight sharp-crested travelling waves advected by a current
@@ -374,6 +375,8 @@ SDL_GPUTextureFormat hostTextureFormat(uint32_t format_byte)
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_R5G6B5:
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8R8G8B8:
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_L8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_R8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_G8B8:
     case RECOMP_D3D_TEXTURE_FORMAT_A8L8:
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_AL8:
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_X1R5G5B5:
@@ -381,8 +384,22 @@ SDL_GPUTextureFormat hostTextureFormat(uint32_t format_byte)
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_X8R8G8B8:
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8:
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8L8:
+    case RECOMP_D3D_TEXTURE_FORMAT_YUY2:
+    case RECOMP_D3D_TEXTURE_FORMAT_UYVY:
+    case RECOMP_D3D_TEXTURE_FORMAT_L6V5U5:
     case RECOMP_D3D_TEXTURE_FORMAT_V8U8:
+    case RECOMP_D3D_TEXTURE_FORMAT_R8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_L16:
+    case RECOMP_D3D_TEXTURE_FORMAT_V16U16:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_L16:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_V16U16:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_L6V5U5:
     case RECOMP_D3D_TEXTURE_FORMAT_A8B8G8R8:
+    case RECOMP_D3D_TEXTURE_FORMAT_B8G8R8A8:
+    case RECOMP_D3D_TEXTURE_FORMAT_R8G8B8A8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8B8G8R8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_B8G8R8A8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_R8G8B8A8:
         return SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
     case RECOMP_D3D_TEXTURE_FORMAT_A8: return SDL_GPU_TEXTUREFORMAT_A8_UNORM;
     default: return SDL_GPU_TEXTUREFORMAT_INVALID;
@@ -396,12 +413,22 @@ bool isLinearTextureFormat(uint32_t format_byte)
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_R5G6B5:
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8R8G8B8:
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_L8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_R8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_G8B8:
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_AL8:
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_X1R5G5B5:
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_A4R4G4B4:
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_X8R8G8B8:
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8:
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8L8:
+    case RECOMP_D3D_TEXTURE_FORMAT_YUY2:
+    case RECOMP_D3D_TEXTURE_FORMAT_UYVY:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_L16:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_V16U16:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_L6V5U5:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8B8G8R8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_B8G8R8A8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_R8G8B8A8:
         return true;
     default:
         return false;
@@ -421,8 +448,14 @@ bool isSwizzledTextureFormat(uint32_t format_byte)
     case RECOMP_D3D_TEXTURE_FORMAT_X8R8G8B8:
     case RECOMP_D3D_TEXTURE_FORMAT_A8:
     case RECOMP_D3D_TEXTURE_FORMAT_A8L8:
+    case RECOMP_D3D_TEXTURE_FORMAT_L6V5U5:
     case RECOMP_D3D_TEXTURE_FORMAT_V8U8:
+    case RECOMP_D3D_TEXTURE_FORMAT_R8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_L16:
+    case RECOMP_D3D_TEXTURE_FORMAT_V16U16:
     case RECOMP_D3D_TEXTURE_FORMAT_A8B8G8R8:
+    case RECOMP_D3D_TEXTURE_FORMAT_B8G8R8A8:
+    case RECOMP_D3D_TEXTURE_FORMAT_R8G8B8A8:
         return true;
     default:
         return false;
@@ -446,11 +479,30 @@ void convertRowMajorToBgra8(uint32_t format_byte, const uint8_t *src, uint32_t t
         }
         break;
     case RECOMP_D3D_TEXTURE_FORMAT_A8B8G8R8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8B8G8R8:
         for (uint32_t i = 0u; i < texel_count; ++i) {
             dst[i * 4u + 0u] = src[i * 4u + 2u];
             dst[i * 4u + 1u] = src[i * 4u + 1u];
             dst[i * 4u + 2u] = src[i * 4u + 0u];
             dst[i * 4u + 3u] = src[i * 4u + 3u];
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_B8G8R8A8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_B8G8R8A8:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            dst[i * 4u + 0u] = src[i * 4u + 3u];
+            dst[i * 4u + 1u] = src[i * 4u + 2u];
+            dst[i * 4u + 2u] = src[i * 4u + 1u];
+            dst[i * 4u + 3u] = src[i * 4u + 0u];
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_R8G8B8A8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_R8G8B8A8:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            dst[i * 4u + 0u] = src[i * 4u + 1u];
+            dst[i * 4u + 1u] = src[i * 4u + 2u];
+            dst[i * 4u + 2u] = src[i * 4u + 3u];
+            dst[i * 4u + 3u] = src[i * 4u + 0u];
         }
         break;
     case RECOMP_D3D_TEXTURE_FORMAT_A4R4G4B4:
@@ -531,6 +583,7 @@ void convertRowMajorToBgra8(uint32_t format_byte, const uint8_t *src, uint32_t t
         }
         break;
     case RECOMP_D3D_TEXTURE_FORMAT_V8U8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_G8B8:
         for (uint32_t i = 0u; i < texel_count; ++i) {
             const uint8_t u = static_cast<uint8_t>(src[i * 2u] + 128u);
             const uint8_t v = static_cast<uint8_t>(src[i * 2u + 1u] + 128u);
@@ -540,6 +593,77 @@ void convertRowMajorToBgra8(uint32_t format_byte, const uint8_t *src, uint32_t t
             dst[i * 4u + 3u] = 0xffu;
         }
         break;
+    case RECOMP_D3D_TEXTURE_FORMAT_R8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_R8B8:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            dst[i * 4u + 0u] = src[i * 2u];
+            dst[i * 4u + 1u] = 0u;
+            dst[i * 4u + 2u] = src[i * 2u + 1u];
+            dst[i * 4u + 3u] = 0xffu;
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_L6V5U5:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_L6V5U5:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            const uint16_t v = static_cast<uint16_t>(src[i * 2u] | (src[i * 2u + 1u] << 8u));
+            const int8_t u5 = static_cast<int8_t>((v & 0x1fu) << 3) >> 3;
+            const int8_t v5 = static_cast<int8_t>(((v >> 5u) & 0x1fu) << 3) >> 3;
+            const uint8_t l6 = static_cast<uint8_t>((v >> 10u) & 0x3fu);
+            dst[i * 4u + 0u] = static_cast<uint8_t>((l6 << 2) | (l6 >> 4));
+            dst[i * 4u + 1u] = static_cast<uint8_t>(v5 * 8 + 128);
+            dst[i * 4u + 2u] = static_cast<uint8_t>(u5 * 8 + 128);
+            dst[i * 4u + 3u] = 0xffu;
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_L16:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_L16:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            const uint8_t hi = src[i * 2u + 1u];
+            dst[i * 4u + 0u] = hi;
+            dst[i * 4u + 1u] = hi;
+            dst[i * 4u + 2u] = hi;
+            dst[i * 4u + 3u] = 0xffu;
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_V16U16:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_V16U16:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            const uint8_t u = static_cast<uint8_t>(src[i * 4u + 1u] + 128u);
+            const uint8_t v = static_cast<uint8_t>(src[i * 4u + 3u] + 128u);
+            dst[i * 4u + 0u] = 0xffu;
+            dst[i * 4u + 1u] = v;
+            dst[i * 4u + 2u] = u;
+            dst[i * 4u + 3u] = 0xffu;
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_YUY2:
+    case RECOMP_D3D_TEXTURE_FORMAT_UYVY: {
+        const bool uyvy = (format_byte == RECOMP_D3D_TEXTURE_FORMAT_UYVY);
+        const auto clamp_u8 = [](int x) -> uint8_t {
+            return static_cast<uint8_t>(x < 0 ? 0 : (x > 255 ? 255 : x));
+        };
+        for (uint32_t i = 0u; i < texel_count; i += 2u) {
+            const uint8_t *p = src + (i / 2u) * 4u;
+            const int y0 = uyvy ? p[1] : p[0];
+            const int u  = (uyvy ? p[0] : p[1]) - 128;
+            const int y1 = uyvy ? p[3] : p[2];
+            const int v  = (uyvy ? p[2] : p[3]) - 128;
+            const auto write_yuv = [&](uint32_t idx, int y) {
+                if (idx >= texel_count) return;
+                const int c = y - 16;
+                const int r = (298 * c + 409 * v + 128) >> 8;
+                const int g = (298 * c - 100 * u - 208 * v + 128) >> 8;
+                const int b = (298 * c + 516 * u + 128) >> 8;
+                dst[idx * 4u + 0u] = clamp_u8(b);
+                dst[idx * 4u + 1u] = clamp_u8(g);
+                dst[idx * 4u + 2u] = clamp_u8(r);
+                dst[idx * 4u + 3u] = 0xffu;
+            };
+            write_yuv(i, y0);
+            write_yuv(i + 1u, y1);
+        }
+        break;
+    }
     default:
         std::memset(dst, 0xff, static_cast<size_t>(texel_count) * 4u);
         break;
@@ -818,7 +942,7 @@ struct RecompD3dPresenter {
     SDL_GPUSampler *point_sampler = nullptr;
     SDL_GPUSampler *filter_sampler = nullptr;
     SDL_GPUSampler *program_mask_sampler = nullptr;
-    SDL_GPUSampler *address_samplers[6][6]{}; // [address_u][address_v]
+    SDL_GPUSampler *address_samplers[6][6][4]{}; // [address_u][address_v][filter_bits]
 
     // Persistent dynamic ring buffers
     SDL_GPUBuffer *draw_vertex_buffer = nullptr;
@@ -1322,6 +1446,12 @@ RecompD3dPresenterError findOrCreateRenderTarget(
     }
     presenter->render_targets.push_back({desc, texture, desc.width, desc.height});
     presenter->target_bytes += bytes;
+    // Invalidate L1 texture slot so a newly created RT never aliases a stale CPU texture.
+    auto &l1 = presenter->tex_l1[(desc.data >> 6u) & 127u];
+    if (l1.data == desc.data) {
+        l1.data = 0u;
+        l1.slot = UINT32_MAX;
+    }
     entry = &presenter->render_targets.back();
     return RECOMP_D3D_PRESENTER_OK;
 }
@@ -1333,16 +1463,33 @@ SDL_GPUTexture *lookupDepthTarget(
     if (target.no_depth) {
         return nullptr;
     }
-    if (!target.custom_depth) {
-        return target.offscreen ? nullptr : presenter->backbuffer_depth;
+    if (!target.custom_depth && !target.offscreen) {
+        return presenter->backbuffer_depth;
     }
 
-    const RecompD3dTextureDesc &desc = target.depth;
     const uint32_t guest_width = target.offscreen ? target.color.width : presenter->config.width;
     const uint32_t guest_height = target.offscreen ? target.color.height : presenter->config.height;
-    if (desc.data == 0u || desc.width == 0u || desc.height == 0u ||
-        desc.width != guest_width || desc.height != guest_height) {
+    if (guest_width == 0u || guest_height == 0u) {
         return nullptr;
+    }
+
+    RecompD3dTextureDesc key_desc{};
+    if (target.custom_depth) {
+        key_desc = target.depth;
+        if (key_desc.data == 0u || key_desc.width < guest_width || key_desc.height < guest_height) {
+            return nullptr;
+        }
+        key_desc.width = guest_width;
+        key_desc.height = guest_height;
+    } else {
+        /* Xbox allows an offscreen color RT (e.g. PDO's 512x384 main 3D scene)
+           to pair with the device's default depth buffer. Host Vulkan/Metal
+           require matching attachment dimensions, so allocate an offscreen
+           depth target keyed by (data=0, guest_width, guest_height). */
+        key_desc.data = 0u;
+        key_desc.width = guest_width;
+        key_desc.height = guest_height;
+        key_desc.depth = true;
     }
 
     /* A custom depth bound with the main target must match its host size and
@@ -1351,14 +1498,14 @@ SDL_GPUTexture *lookupDepthTarget(
     const bool host_main = !target.offscreen &&
         (presenter->scale != 1.0f || presenter->msaa_count > 1u);
     for (const auto &entry : presenter->depth_targets) {
-        if (entry.desc.data == desc.data && entry.desc.width == desc.width &&
-            entry.desc.height == desc.height && entry.host_main == host_main) {
+        if (entry.desc.data == key_desc.data && entry.desc.width == key_desc.width &&
+            entry.desc.height == key_desc.height && entry.host_main == host_main) {
             return entry.texture;
         }
     }
 
-    const uint32_t width = host_main ? mainWidth(presenter) : desc.width;
-    const uint32_t height = host_main ? mainHeight(presenter) : desc.height;
+    const uint32_t width = host_main ? mainWidth(presenter) : key_desc.width;
+    const uint32_t height = host_main ? mainHeight(presenter) : key_desc.height;
     const uint64_t bytes = host_main ? 0u : static_cast<uint64_t>(width) * height * 4u;
     if (bytes > kTargetByteLimit - presenter->target_bytes) {
         return nullptr;
@@ -1382,30 +1529,34 @@ SDL_GPUTexture *lookupDepthTarget(
     SDL_GPUTexture *new_dt = SDL_CreateGPUTexture(presenter->device, &dt_info);
     if (!new_dt) return nullptr;
 
-    presenter->depth_targets.push_back({desc, new_dt, bytes, host_main, sampleable});
+    presenter->depth_targets.push_back({key_desc, new_dt, bytes, host_main, sampleable});
     presenter->target_bytes += bytes;
     return new_dt;
 }
 
-SDL_GPUSampler *lookupDrawSampler(RecompD3dPresenter *presenter, uint32_t address_u, uint32_t address_v)
+SDL_GPUSampler *lookupDrawSampler(RecompD3dPresenter *presenter, uint32_t address_u, uint32_t address_v,
+                                  uint8_t mag_filter = 0u, uint8_t min_filter = 0u, uint8_t mip_filter = 2u)
 {
     uint32_t u = address_u <= 5u ? address_u : 1u;
     uint32_t v = address_v <= 5u ? address_v : 1u;
-    if (presenter->address_samplers[u][v] != nullptr) {
-        return presenter->address_samplers[u][v];
+    const bool point = (mag_filter == 1u && min_filter == 1u);
+    const bool no_mip = (mip_filter == 0u);
+    const uint32_t fidx = (point ? 1u : 0u) | (no_mip ? 2u : 0u);
+    if (presenter->address_samplers[u][v][fidx] != nullptr) {
+        return presenter->address_samplers[u][v][fidx];
     }
 
     SDL_GPUSamplerCreateInfo desc{};
-    desc.min_filter = SDL_GPU_FILTER_LINEAR;
-    desc.mag_filter = SDL_GPU_FILTER_LINEAR;
-    desc.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+    desc.min_filter = point ? SDL_GPU_FILTER_NEAREST : SDL_GPU_FILTER_LINEAR;
+    desc.mag_filter = point ? SDL_GPU_FILTER_NEAREST : SDL_GPU_FILTER_LINEAR;
+    desc.mipmap_mode = point ? SDL_GPU_SAMPLERMIPMAPMODE_NEAREST : SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
     desc.address_mode_u = hostAddressMode(u);
     desc.address_mode_v = hostAddressMode(v);
     desc.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
     desc.enable_anisotropy = false;
-    desc.max_lod = 1000.0f;  // the zero default would sample only the base mip level
-    presenter->address_samplers[u][v] = SDL_CreateGPUSampler(presenter->device, &desc);
-    return presenter->address_samplers[u][v] ? presenter->address_samplers[u][v] : presenter->filter_sampler;
+    desc.max_lod = no_mip ? 0.0f : 1000.0f;
+    presenter->address_samplers[u][v][fidx] = SDL_CreateGPUSampler(presenter->device, &desc);
+    return presenter->address_samplers[u][v][fidx] ? presenter->address_samplers[u][v][fidx] : presenter->filter_sampler;
 }
 
 bool ensureDynamicBuffers(RecompD3dPresenter *presenter, uint32_t req_vbytes, uint32_t req_ibytes)
@@ -1530,23 +1681,7 @@ SDL_GPUTexture *prepareTextureView(RecompD3dPresenter *presenter, const TextureV
     const bool compressed = desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1 ||
                             desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT3 ||
                             desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT5;
-    const uint32_t levels = compressed && desc.mip_levels ? desc.mip_levels : 1u;
-
-    // Fast-path L1 direct-mapped cache for already-verified static textures this frame:
-    // skips findRenderTarget() + unordered_multimap lookup on >95% of 3D draw calls.
-    if (!linear_tex && !palettized && view.texture_bytes != nullptr) {
-        const auto &l1 = presenter->tex_l1[(desc.data >> 6u) & 127u];
-        if (l1.data == desc.data && l1.slot < kTextureSlots) {
-            TextureEntry &entry = presenter->textures[l1.slot];
-            if (entry.used && entry.data == desc.data &&
-                entry.format_byte == desc.format_byte &&
-                entry.width == desc.width && entry.height == desc.height &&
-                entry.mip_levels == levels &&
-                entry.last_verified_present == presenter->present_count) {
-                return entry.texture;
-            }
-        }
-    }
+    const bool swizzled_uncomp = !desc.linear && isSwizzledTextureFormat(desc.format_byte);
 
     if (desc.depth) {
         for (const auto &entry : presenter->depth_targets) {
@@ -1565,6 +1700,35 @@ SDL_GPUTexture *prepareTextureView(RecompD3dPresenter *presenter, const TextureV
         return rt->texture;
     }
 
+    uint32_t levels = 1u;
+    if (compressed && desc.mip_levels > 1u) {
+        levels = desc.mip_levels;
+    } else if ((swizzled_uncomp || palettized) && desc.mip_levels > 1u) {
+        const uint32_t bpt = palettized ? 1u : (desc.bits_per_pixel / 8u);
+        const uint32_t mip_span = recomp_d3d_texture_swizzled_mip_span(&desc, bpt);
+        if (mip_span > 0u && mip_span <= view.texture_byte_count) {
+            uint32_t max_l = 1u, m = (std::max)(desc.width, desc.height);
+            while (m > 1u) { m >>= 1u; ++max_l; }
+            levels = (std::min)(desc.mip_levels, max_l);
+        }
+    }
+
+    // Fast-path L1 direct-mapped cache for already-verified static textures this frame:
+    // skips unordered_multimap lookup on >95% of 3D draw calls (checked after RT/depth!).
+    if (!linear_tex && !palettized && view.texture_bytes != nullptr) {
+        const auto &l1 = presenter->tex_l1[(desc.data >> 6u) & 127u];
+        if (l1.data == desc.data && l1.slot < kTextureSlots) {
+            TextureEntry &entry = presenter->textures[l1.slot];
+            if (entry.used && entry.data == desc.data &&
+                entry.format_byte == desc.format_byte &&
+                entry.width == desc.width && entry.height == desc.height &&
+                entry.mip_levels == levels &&
+                entry.last_verified_present == presenter->present_count) {
+                return entry.texture;
+            }
+        }
+    }
+
     /* The D3D11 presenter's size checks: a short guest view must not be read
        past its end, nor uploaded from past the end of a transfer buffer. */
     if (compressed) {
@@ -1581,8 +1745,13 @@ SDL_GPUTexture *prepareTextureView(RecompD3dPresenter *presenter, const TextureV
         }
     }
 
-    if (palettized && (view.palette_bytes == nullptr || view.palette_byte_count != kPaletteBytes)) {
-        return nullptr;
+    uint8_t padded_palette[kPaletteBytes]{};
+    if (palettized) {
+        if (view.palette_bytes == nullptr || view.palette_byte_count == 0u ||
+            view.palette_byte_count > kPaletteBytes || (view.palette_byte_count & 3u) != 0u) {
+            return nullptr;
+        }
+        std::memcpy(padded_palette, view.palette_bytes, view.palette_byte_count);
     }
 
     const auto cached = presenter->texture_index.equal_range(desc.data);
@@ -1601,7 +1770,7 @@ SDL_GPUTexture *prepareTextureView(RecompD3dPresenter *presenter, const TextureV
         TextureEntry &entry = presenter->textures[it->second];
         if (entry.format_byte == desc.format_byte &&
             entry.width == desc.width && entry.height == desc.height && entry.mip_levels == levels &&
-            (!palettized || std::memcmp(entry.palette, view.palette_bytes, kPaletteBytes) == 0)) {
+            (!palettized || std::memcmp(entry.palette, padded_palette, kPaletteBytes) == 0)) {
             if (fingerprinted) {
                 // Within the same frame, static swizzled/compressed textures do not mutate;
                 // skip re-hashing 128 guest-RAM cache lines on every draw call.
@@ -1719,48 +1888,85 @@ SDL_GPUTexture *prepareTextureView(RecompD3dPresenter *presenter, const TextureV
         upload_bytes = unswizzled.data();
         upload_size = static_cast<uint32_t>(packed_size);
     } else if (palettized) {
-        const size_t texels = static_cast<size_t>(desc.width) * desc.height;
-        if (texels > view.texture_byte_count) return nullptr;
-        std::vector<uint8_t> indices(texels);
-        if (!recomp_d3d_texture_unswizzle(
-                static_cast<const uint8_t *>(view.texture_bytes),
-                indices.data(), desc.width, desc.height, 1u)) {
-            return nullptr;
+        size_t total_out = 0u;
+        {
+            uint32_t cw = desc.width, ch = desc.height;
+            for (uint32_t lvl = 0u; lvl < levels; ++lvl) {
+                total_out += static_cast<size_t>(cw) * ch * 4u;
+                cw = cw > 1u ? cw / 2u : 1u;
+                ch = ch > 1u ? ch / 2u : 1u;
+            }
         }
-        unswizzled.resize(texels * 4u);
-        const auto *palette = static_cast<const uint8_t *>(view.palette_bytes);
-        for (size_t i = 0u; i < texels; ++i) {
-            std::memcpy(unswizzled.data() + i * 4u, palette + indices[i] * 4u, 4u);
+        unswizzled.resize(total_out);
+        const auto *src_all = static_cast<const uint8_t *>(view.texture_bytes);
+        uint32_t cw = desc.width, ch = desc.height;
+        size_t src_off = 0u, dst_off = 0u;
+        for (uint32_t lvl = 0u; lvl < levels; ++lvl) {
+            const size_t texels = static_cast<size_t>(cw) * ch;
+            if (src_off + texels > view.texture_byte_count) return nullptr;
+            std::vector<uint8_t> indices(texels);
+            if (!recomp_d3d_texture_unswizzle(src_all + src_off, indices.data(), cw, ch, 1u)) {
+                return nullptr;
+            }
+            for (size_t i = 0u; i < texels; ++i) {
+                std::memcpy(unswizzled.data() + dst_off + i * 4u, padded_palette + indices[i] * 4u, 4u);
+            }
+            src_off += texels;
+            dst_off += texels * 4u;
+            cw = cw > 1u ? cw / 2u : 1u;
+            ch = ch > 1u ? ch / 2u : 1u;
         }
         upload_bytes = unswizzled.data();
         upload_size = static_cast<uint32_t>(unswizzled.size());
-    } else if (isSwizzledTextureFormat(desc.format_byte) && !desc.linear) {
-        const size_t texels = static_cast<size_t>(desc.width) * desc.height;
+    } else if (swizzled_uncomp) {
         const size_t texel_bytes = desc.bits_per_pixel / 8u;
-        if (texels * texel_bytes > view.texture_byte_count) return nullptr;
-        unswizzled.resize(texels * texel_bytes);
-        if (!recomp_d3d_texture_unswizzle(
-                static_cast<const uint8_t *>(view.texture_bytes),
-                unswizzled.data(), desc.width, desc.height, static_cast<uint32_t>(texel_bytes))) {
-            return nullptr;
-        }
-        if (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_A8) {
-            if (expand_a8) {
-                // Fallback for Vulkan drivers without VK_KHR_maintenance5 (VK_FORMAT_A8_UNORM_KHR):
-                // expand A8 to BGRA8 (255, 255, 255, alpha) so shader .a reads match identically.
-                std::vector<uint8_t> bgra(texels * 4u);
-                for (size_t i = 0u; i < texels; ++i) {
-                    bgra[i * 4u + 0u] = 0xffu;
-                    bgra[i * 4u + 1u] = 0xffu;
-                    bgra[i * 4u + 2u] = 0xffu;
-                    bgra[i * 4u + 3u] = unswizzled[i];
-                }
-                unswizzled = std::move(bgra);
+        const size_t out_bpp = (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_A8 && !expand_a8) ? 1u : 4u;
+        size_t total_out = 0u;
+        {
+            uint32_t cw = desc.width, ch = desc.height;
+            for (uint32_t lvl = 0u; lvl < levels; ++lvl) {
+                total_out += static_cast<size_t>(cw) * ch * out_bpp;
+                cw = cw > 1u ? cw / 2u : 1u;
+                ch = ch > 1u ? ch / 2u : 1u;
             }
-        } else if (desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_A8R8G8B8) {
-            std::vector<uint8_t> bgra(texels * 4u);
-            convertRowMajorToBgra8(desc.format_byte, unswizzled.data(), static_cast<uint32_t>(texels), bgra.data());
-            unswizzled = std::move(bgra);
+        }
+        unswizzled.resize(total_out);
+        const auto *src_all = static_cast<const uint8_t *>(view.texture_bytes);
+        uint32_t cw = desc.width, ch = desc.height;
+        size_t src_off = 0u, dst_off = 0u;
+        for (uint32_t lvl = 0u; lvl < levels; ++lvl) {
+            const size_t texels = static_cast<size_t>(cw) * ch;
+            const size_t mip_src = texels * texel_bytes;
+            if (src_off + mip_src > view.texture_byte_count) return nullptr;
+            if (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_A8R8G8B8 ||
+                (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_A8 && !expand_a8)) {
+                if (!recomp_d3d_texture_unswizzle(src_all + src_off, unswizzled.data() + dst_off,
+                        cw, ch, static_cast<uint32_t>(texel_bytes))) {
+                    return nullptr;
+                }
+            } else {
+                std::vector<uint8_t> raw_mip(mip_src);
+                if (!recomp_d3d_texture_unswizzle(src_all + src_off, raw_mip.data(),
+                        cw, ch, static_cast<uint32_t>(texel_bytes))) {
+                    return nullptr;
+                }
+                if (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_A8) {
+                    uint8_t *bgra = unswizzled.data() + dst_off;
+                    for (size_t i = 0u; i < texels; ++i) {
+                        bgra[i * 4u + 0u] = 0xffu;
+                        bgra[i * 4u + 1u] = 0xffu;
+                        bgra[i * 4u + 2u] = 0xffu;
+                        bgra[i * 4u + 3u] = raw_mip[i];
+                    }
+                } else {
+                    convertRowMajorToBgra8(desc.format_byte, raw_mip.data(),
+                        static_cast<uint32_t>(texels), unswizzled.data() + dst_off);
+                }
+            }
+            src_off += mip_src;
+            dst_off += texels * out_bpp;
+            cw = cw > 1u ? cw / 2u : 1u;
+            ch = ch > 1u ? ch / 2u : 1u;
         }
         upload_bytes = unswizzled.data();
         upload_size = static_cast<uint32_t>(unswizzled.size());
@@ -1788,7 +1994,7 @@ SDL_GPUTexture *prepareTextureView(RecompD3dPresenter *presenter, const TextureV
         job.upload_levels = levels;
         job.upload_block_bytes = (compressed && !decompress_dxt)
             ? ((desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1) ? 8u : 16u) : 0u;
-        job.upload_decompress_dxt = decompress_dxt;
+        job.upload_decompress_dxt = decompress_dxt || (levels > 1u && !compressed);
         if (!unswizzled.empty() && upload_bytes == unswizzled.data()) {
             job.upload_data = std::move(unswizzled);
         } else {
@@ -1831,14 +2037,15 @@ SDL_GPUTexture *prepareTextureView(RecompD3dPresenter *presenter, const TextureV
                         cur_w = cur_w > 1u ? cur_w / 2u : 1u;
                         cur_h = cur_h > 1u ? cur_h / 2u : 1u;
                     }
-                } else if (decompress_dxt) {
+                } else if (decompress_dxt || levels > 1u) {
+                    const uint32_t out_bpp = (format == SDL_GPU_TEXTUREFORMAT_A8_UNORM) ? 1u : 4u;
                     uint32_t cur_w = desc.width, cur_h = desc.height, cur_offset = 0u;
                     for (uint32_t lvl = 0; lvl < levels; ++lvl) {
                         SDL_GPUTextureTransferInfo src_info{tbuf, cur_offset, cur_w, cur_h};
                         SDL_GPUTextureRegion dst_reg{gpu_tex, lvl, 0, 0, 0, 0, cur_w, cur_h, 1};
                         SDL_UploadToGPUTexture(cpass, &src_info, &dst_reg, false);
 
-                        cur_offset += cur_w * cur_h * 4u;
+                        cur_offset += cur_w * cur_h * out_bpp;
                         cur_w = cur_w > 1u ? cur_w / 2u : 1u;
                         cur_h = cur_h > 1u ? cur_h / 2u : 1u;
                     }
@@ -1867,7 +2074,7 @@ SDL_GPUTexture *prepareTextureView(RecompD3dPresenter *presenter, const TextureV
     entry.fingerprint = (fingerprinted || linear_tex) ? get_fingerprint() : 0u;
     entry.last_verified_present = presenter->present_count;
     entry.texture = gpu_tex;
-    if (palettized) std::memcpy(entry.palette, view.palette_bytes, kPaletteBytes);
+    if (palettized) std::memcpy(entry.palette, padded_palette, kPaletteBytes);
 
     presenter->texture_index.insert({desc.data, slot});
     if (!linear_tex && !palettized) {
@@ -1959,7 +2166,7 @@ const char *programAttrMslType(uint8_t type)
 void appendFixedStageHelperGlsl(std::string &s)
 {
     s += R"(
-vec4 ff_select_arg(int arg, vec4 cur, vec4 diff, vec4 tex, vec4 tfac, vec3 spec) {
+vec4 ff_select_arg(int arg, vec4 cur, vec4 diff, vec4 tex, vec4 tfac, vec3 spec, vec4 tmp) {
     int base = arg & 15;
     vec4 v = cur;
     if (base == 0) v = diff;
@@ -1967,11 +2174,12 @@ vec4 ff_select_arg(int arg, vec4 cur, vec4 diff, vec4 tex, vec4 tfac, vec3 spec)
     else if (base == 2) v = tex;
     else if (base == 3) v = tfac;
     else if (base == 4) v = vec4(spec, 1.0);
+    else if (base == 5) v = tmp;
     if ((arg & 16) != 0) v = vec4(1.0) - v;
     if ((arg & 32) != 0) v = v.aaaa;
     return v;
 }
-vec3 ff_eval_rgb(int op, vec4 a1, vec4 a2, vec4 cur, vec4 diff, vec4 tex, vec4 tfac) {
+vec3 ff_eval_rgb(int op, vec4 a0, vec4 a1, vec4 a2, vec4 cur, vec4 diff, vec4 tex, vec4 tfac) {
     if (op == 2) return a1.rgb;
     if (op == 3) return a2.rgb;
     if (op == 4) return a1.rgb * a2.rgb;
@@ -1993,11 +2201,11 @@ vec3 ff_eval_rgb(int op, vec4 a1, vec4 a2, vec4 cur, vec4 diff, vec4 tex, vec4 t
     if (op == 20) return clamp((1.0 - a1.a) * a2.rgb + a1.rgb, 0.0, 1.0);
     if (op == 21) return clamp((1.0 - a1.rgb) * a2.rgb + vec3(a1.a), 0.0, 1.0);
     if (op == 22) return vec3(clamp(dot(a1.rgb * 2.0 - 1.0, a2.rgb * 2.0 - 1.0), 0.0, 1.0));
-    if (op == 23) return clamp(cur.rgb + a1.rgb * a2.rgb, 0.0, 1.0);
-    if (op == 24) return mix(a2.rgb, a1.rgb, cur.rgb);
+    if (op == 23) return clamp(a0.rgb + a1.rgb * a2.rgb, 0.0, 1.0);
+    if (op == 24) return mix(a2.rgb, a1.rgb, a0.rgb);
     return a1.rgb * a2.rgb;
 }
-float ff_eval_alpha(int op, vec4 a1, vec4 a2, vec4 cur, vec4 diff, vec4 tex, vec4 tfac) {
+float ff_eval_alpha(int op, vec4 a0, vec4 a1, vec4 a2, vec4 cur, vec4 diff, vec4 tex, vec4 tfac) {
     if (op <= 1) return cur.a;
     if (op == 2) return a1.a;
     if (op == 3) return a2.a;
@@ -2014,6 +2222,8 @@ float ff_eval_alpha(int op, vec4 a1, vec4 a2, vec4 cur, vec4 diff, vec4 tex, vec
     if (op == 14) return mix(a2.a, a1.a, tex.a);
     if (op == 15) return mix(a2.a, a1.a, tfac.a);
     if (op == 16) return clamp(a1.a + a2.a * (1.0 - tex.a), 0.0, 1.0);
+    if (op == 23) return clamp(a0.a + a1.a * a2.a, 0.0, 1.0);
+    if (op == 24) return mix(a2.a, a1.a, a0.a);
     return a1.a * a2.a;
 }
 )";
@@ -2022,7 +2232,7 @@ float ff_eval_alpha(int op, vec4 a1, vec4 a2, vec4 cur, vec4 diff, vec4 tex, vec
 void appendFixedStageHelperMsl(std::string &s)
 {
     s += R"(
-float4 ff_select_arg(int arg, float4 cur, float4 diff, float4 tex, float4 tfac, float3 spec) {
+float4 ff_select_arg(int arg, float4 cur, float4 diff, float4 tex, float4 tfac, float3 spec, float4 tmp) {
     int base = arg & 15;
     float4 v = cur;
     if (base == 0) v = diff;
@@ -2030,11 +2240,12 @@ float4 ff_select_arg(int arg, float4 cur, float4 diff, float4 tex, float4 tfac, 
     else if (base == 2) v = tex;
     else if (base == 3) v = tfac;
     else if (base == 4) v = float4(spec, 1.0);
+    else if (base == 5) v = tmp;
     if ((arg & 16) != 0) v = float4(1.0) - v;
     if ((arg & 32) != 0) v = v.aaaa;
     return v;
 }
-float3 ff_eval_rgb(int op, float4 a1, float4 a2, float4 cur, float4 diff, float4 tex, float4 tfac) {
+float3 ff_eval_rgb(int op, float4 a0, float4 a1, float4 a2, float4 cur, float4 diff, float4 tex, float4 tfac) {
     if (op == 2) return a1.rgb;
     if (op == 3) return a2.rgb;
     if (op == 4) return a1.rgb * a2.rgb;
@@ -2056,11 +2267,11 @@ float3 ff_eval_rgb(int op, float4 a1, float4 a2, float4 cur, float4 diff, float4
     if (op == 20) return saturate((1.0 - a1.a) * a2.rgb + a1.rgb);
     if (op == 21) return saturate((1.0 - a1.rgb) * a2.rgb + float3(a1.a));
     if (op == 22) return float3(saturate(dot(a1.rgb * 2.0 - 1.0, a2.rgb * 2.0 - 1.0)));
-    if (op == 23) return saturate(cur.rgb + a1.rgb * a2.rgb);
-    if (op == 24) return mix(a2.rgb, a1.rgb, cur.rgb);
+    if (op == 23) return saturate(a0.rgb + a1.rgb * a2.rgb);
+    if (op == 24) return mix(a2.rgb, a1.rgb, a0.rgb);
     return a1.rgb * a2.rgb;
 }
-float ff_eval_alpha(int op, float4 a1, float4 a2, float4 cur, float4 diff, float4 tex, float4 tfac) {
+float ff_eval_alpha(int op, float4 a0, float4 a1, float4 a2, float4 cur, float4 diff, float4 tex, float4 tfac) {
     if (op <= 1) return cur.a;
     if (op == 2) return a1.a;
     if (op == 3) return a2.a;
@@ -2077,6 +2288,8 @@ float ff_eval_alpha(int op, float4 a1, float4 a2, float4 cur, float4 diff, float
     if (op == 14) return mix(a2.a, a1.a, tex.a);
     if (op == 15) return mix(a2.a, a1.a, tfac.a);
     if (op == 16) return saturate(a1.a + a2.a * (1.0 - tex.a));
+    if (op == 23) return saturate(a0.a + a1.a * a2.a);
+    if (op == 24) return mix(a2.a, a1.a, a0.a);
     return a1.a * a2.a;
 }
 )";
@@ -2351,6 +2564,11 @@ std::string buildMslShader(const RecompD3dVertexLayout &layout, const ShaderDesc
                 s += "        } else if (_tmode == 3u) {\n";
                 s += "            float3 _cpn = dot(_cam_pos, _cam_pos) > 1e-12 ? normalize(_cam_pos) : float3(0.0, 0.0, 1.0);\n";
                 s += "            _base_in = float4(reflect(_cpn, _cam_nrm), 1.0);\n";
+                s += "        } else if (_tmode == 4u) {\n";
+                s += "            float3 _cpn = dot(_cam_pos, _cam_pos) > 1e-12 ? normalize(_cam_pos) : float3(0.0, 0.0, 1.0);\n";
+                s += "            float3 _r = reflect(_cpn, _cam_nrm);\n";
+                s += "            float _m = 2.0 * sqrt(_r.x * _r.x + _r.y * _r.y + (_r.z - 1.0) * (_r.z - 1.0));\n";
+                s += "            _base_in = float4(_m > 1e-6 ? float2(_r.x / _m + 0.5, -_r.y / _m + 0.5) : float2(0.5), 0.0, 1.0);\n";
                 s += "        } else {\n";
                 s += "            _base_in = float4(_uv[_tci & 3u], 1.0, 0.0);\n";
                 s += "        }\n";
@@ -2450,9 +2668,13 @@ std::string buildMslShader(const RecompD3dVertexLayout &layout, const ShaderDesc
             s += ps_body;
         } else {
             s += "    float2 _uv0 = " + std::string(desc.is_point_list ? "pt_coord" : "(in.tc0.xy / (abs(in.tc0.w) > 1e-6 ? in.tc0.w : 1.0))") + ";\n";
+            if (layout.pretransformed && !desc.is_point_list) {
+                s += "    _uv0 = clamp(_uv0, u.texcoord_clamp.xy, u.texcoord_clamp.zw);\n";
+            }
             s += "    float2 _uv1 = in.tc1.xy / (abs(in.tc1.w) > 1e-6 ? in.tc1.w : 1.0);\n";
             s += "    float2 _uv2 = in.tc2.xy / (abs(in.tc2.w) > 1e-6 ? in.tc2.w : 1.0);\n";
             s += "    float2 _uv3 = " + std::string(desc.is_point_list ? "pt_coord" : "(in.tc3.xy / (abs(in.tc3.w) > 1e-6 ? in.tc3.w : 1.0))") + ";\n";
+            s += "    float _tb[4] = { ef.tex_bound.x, ef.tex_bound.y, ef.tex_bound.z, ef.tex_bound.w };\n";
             s += "    float4 _t[4];\n";
             s += "    _t[0] = ef.tex_bound.x > 0.5 ? guest_texture.sample(guest_sampler, _uv0 * ef.tex_scale_01.xy) : float4(1.0);\n";
             s += "    _t[1] = ef.tex_bound.y > 0.5 ? alpha_mask.sample(mask_sampler, _uv1 * ef.tex_scale_01.zw) : float4(1.0);\n";
@@ -2460,17 +2682,21 @@ std::string buildMslShader(const RecompD3dVertexLayout &layout, const ShaderDesc
             s += "    _t[3] = ef.tex_bound.w > 0.5 ? stage3_tex.sample(stage3_sampler, _uv3 * ef.tex_scale_23.zw) : float4(1.0);\n";
             s += "    float4 _diff = (ef.ff_color[0].w > 0.5) ? in.color : float4(1.0);\n";
             s += "    float4 _cur = _diff;\n";
+            s += "    float4 _tmp = float4(0.0);\n";
             s += "    for (int _st = 0; _st < 4; ++_st) {\n";
             s += "        int _cop = int(ef.ff_color[_st].x);\n";
             s += "        if (_cop <= 1) break;\n";
-            s += "        float4 _ca1 = ff_select_arg(int(ef.ff_color[_st].y), _cur, _diff, _t[_st], u.texture_factor, in.lit_specular);\n";
-            s += "        float4 _ca2 = ff_select_arg(int(ef.ff_color[_st].z), _cur, _diff, _t[_st], u.texture_factor, in.lit_specular);\n";
+            s += "        if (ef.ff_alpha[_st].w > 0.5 && _tb[_st] > 0.5 && _t[_st].a < (0.5 / 255.0)) discard_fragment();\n";
+            s += "        float4 _ca0 = ff_select_arg(int(ef.ff_extra[_st].x), _cur, _diff, _t[_st], u.texture_factor, in.lit_specular, _tmp);\n";
+            s += "        float4 _ca1 = ff_select_arg(int(ef.ff_color[_st].y), _cur, _diff, _t[_st], u.texture_factor, in.lit_specular, _tmp);\n";
+            s += "        float4 _ca2 = ff_select_arg(int(ef.ff_color[_st].z), _cur, _diff, _t[_st], u.texture_factor, in.lit_specular, _tmp);\n";
             s += "        int _aop = int(ef.ff_alpha[_st].x);\n";
-            s += "        float4 _aa1 = ff_select_arg(int(ef.ff_alpha[_st].y), _cur, _diff, _t[_st], u.texture_factor, in.lit_specular);\n";
-            s += "        float4 _aa2 = ff_select_arg(int(ef.ff_alpha[_st].z), _cur, _diff, _t[_st], u.texture_factor, in.lit_specular);\n";
-            s += "        float3 _nrgb = ff_eval_rgb(_cop, _ca1, _ca2, _cur, _diff, _t[_st], u.texture_factor);\n";
-            s += "        float _na = ff_eval_alpha(_aop, _aa1, _aa2, _cur, _diff, _t[_st], u.texture_factor);\n";
-            s += "        _cur = float4(_nrgb, _na);\n";
+            s += "        float4 _aa0 = ff_select_arg(int(ef.ff_extra[_st].y), _cur, _diff, _t[_st], u.texture_factor, in.lit_specular, _tmp);\n";
+            s += "        float4 _aa1 = ff_select_arg(int(ef.ff_alpha[_st].y), _cur, _diff, _t[_st], u.texture_factor, in.lit_specular, _tmp);\n";
+            s += "        float4 _aa2 = ff_select_arg(int(ef.ff_alpha[_st].z), _cur, _diff, _t[_st], u.texture_factor, in.lit_specular, _tmp);\n";
+            s += "        float3 _nrgb = ff_eval_rgb(_cop, _ca0, _ca1, _ca2, _cur, _diff, _t[_st], u.texture_factor);\n";
+            s += "        float _na = ff_eval_alpha(_aop, _aa0, _aa1, _aa2, _cur, _diff, _t[_st], u.texture_factor);\n";
+            s += "        if (int(ef.ff_extra[_st].z) == 5) _tmp = float4(_nrgb, _na); else _cur = float4(_nrgb, _na);\n";
             s += "    }\n";
             s += "    shaded = _cur;\n";
             s += has_specular ? "    shaded.rgb += in.lit_specular;\n"
@@ -3077,6 +3303,11 @@ std::string buildGlslVertexShader(const RecompD3dVertexLayout &layout, const Sha
                 s += "        } else if (_tmode == 3u) {\n";
                 s += "            vec3 _cpn = dot(_cam_pos, _cam_pos) > 1e-12 ? normalize(_cam_pos) : vec3(0.0, 0.0, 1.0);\n";
                 s += "            _base_in = vec4(reflect(_cpn, _cam_nrm), 1.0);\n";
+                s += "        } else if (_tmode == 4u) {\n";
+                s += "            vec3 _cpn = dot(_cam_pos, _cam_pos) > 1e-12 ? normalize(_cam_pos) : vec3(0.0, 0.0, 1.0);\n";
+                s += "            vec3 _r = reflect(_cpn, _cam_nrm);\n";
+                s += "            float _m = 2.0 * sqrt(_r.x * _r.x + _r.y * _r.y + (_r.z - 1.0) * (_r.z - 1.0));\n";
+                s += "            _base_in = vec4(_m > 1e-6 ? vec2(_r.x / _m + 0.5, -_r.y / _m + 0.5) : vec2(0.5), 0.0, 1.0);\n";
                 s += "        } else {\n";
                 s += "            _base_in = vec4(_uv[_tci & 3u], 1.0, 0.0);\n";
                 s += "        }\n";
@@ -3182,6 +3413,7 @@ std::string buildGlslFragmentShader(const RecompD3dVertexLayout &layout, const S
              "    vec4 bump_lum[4];\n"
              "    vec4 ff_color[4];\n"
              "    vec4 ff_alpha[4];\n"
+             "    vec4 ff_extra[4];\n"
              "} ef;\n";
         s += "layout(set = 2, binding = 0) uniform sampler2D guest_texture;\n";
         s += "layout(set = 2, binding = 1) uniform sampler2D stage1_tex;\n";
@@ -3236,9 +3468,13 @@ std::string buildGlslFragmentShader(const RecompD3dVertexLayout &layout, const S
             s += ps_body;
         } else {
             s += "    vec2 _uv0 = " + std::string(desc.is_point_list ? "gl_PointCoord" : "(v_tc0.xy / (abs(v_tc0.w) > 1e-6 ? v_tc0.w : 1.0))") + ";\n";
+            if (layout.pretransformed && !desc.is_point_list) {
+                s += "    _uv0 = clamp(_uv0, u.texcoord_clamp.xy, u.texcoord_clamp.zw);\n";
+            }
             s += "    vec2 _uv1 = v_tc1.xy / (abs(v_tc1.w) > 1e-6 ? v_tc1.w : 1.0);\n";
             s += "    vec2 _uv2 = v_tc2.xy / (abs(v_tc2.w) > 1e-6 ? v_tc2.w : 1.0);\n";
             s += "    vec2 _uv3 = " + std::string(desc.is_point_list ? "gl_PointCoord" : "(v_tc3.xy / (abs(v_tc3.w) > 1e-6 ? v_tc3.w : 1.0))") + ";\n";
+            s += "    float _tb[4] = float[4](ef.tex_bound.x, ef.tex_bound.y, ef.tex_bound.z, ef.tex_bound.w);\n";
             s += "    vec4 _t[4];\n";
             s += "    _t[0] = ef.tex_bound.x > 0.5 ? texture(guest_texture, _uv0 * ef.tex_scale_01.xy) : vec4(1.0);\n";
             s += "    _t[1] = ef.tex_bound.y > 0.5 ? texture(stage1_tex, _uv1 * ef.tex_scale_01.zw) : vec4(1.0);\n";
@@ -3246,17 +3482,21 @@ std::string buildGlslFragmentShader(const RecompD3dVertexLayout &layout, const S
             s += "    _t[3] = ef.tex_bound.w > 0.5 ? texture(stage3_tex, _uv3 * ef.tex_scale_23.zw) : vec4(1.0);\n";
             s += "    vec4 _diff = (ef.ff_color[0].w > 0.5) ? v_color : vec4(1.0);\n";
             s += "    vec4 _cur = _diff;\n";
+            s += "    vec4 _tmp = vec4(0.0);\n";
             s += "    for (int _st = 0; _st < 4; ++_st) {\n";
             s += "        int _cop = int(ef.ff_color[_st].x);\n";
             s += "        if (_cop <= 1) break;\n";
-            s += "        vec4 _ca1 = ff_select_arg(int(ef.ff_color[_st].y), _cur, _diff, _t[_st], u.texture_factor, v_lit_specular);\n";
-            s += "        vec4 _ca2 = ff_select_arg(int(ef.ff_color[_st].z), _cur, _diff, _t[_st], u.texture_factor, v_lit_specular);\n";
+            s += "        if (ef.ff_alpha[_st].w > 0.5 && _tb[_st] > 0.5 && _t[_st].a < (0.5 / 255.0)) discard;\n";
+            s += "        vec4 _ca0 = ff_select_arg(int(ef.ff_extra[_st].x), _cur, _diff, _t[_st], u.texture_factor, v_lit_specular, _tmp);\n";
+            s += "        vec4 _ca1 = ff_select_arg(int(ef.ff_color[_st].y), _cur, _diff, _t[_st], u.texture_factor, v_lit_specular, _tmp);\n";
+            s += "        vec4 _ca2 = ff_select_arg(int(ef.ff_color[_st].z), _cur, _diff, _t[_st], u.texture_factor, v_lit_specular, _tmp);\n";
             s += "        int _aop = int(ef.ff_alpha[_st].x);\n";
-            s += "        vec4 _aa1 = ff_select_arg(int(ef.ff_alpha[_st].y), _cur, _diff, _t[_st], u.texture_factor, v_lit_specular);\n";
-            s += "        vec4 _aa2 = ff_select_arg(int(ef.ff_alpha[_st].z), _cur, _diff, _t[_st], u.texture_factor, v_lit_specular);\n";
-            s += "        vec3 _nrgb = ff_eval_rgb(_cop, _ca1, _ca2, _cur, _diff, _t[_st], u.texture_factor);\n";
-            s += "        float _na = ff_eval_alpha(_aop, _aa1, _aa2, _cur, _diff, _t[_st], u.texture_factor);\n";
-            s += "        _cur = vec4(_nrgb, _na);\n";
+            s += "        vec4 _aa0 = ff_select_arg(int(ef.ff_extra[_st].y), _cur, _diff, _t[_st], u.texture_factor, v_lit_specular, _tmp);\n";
+            s += "        vec4 _aa1 = ff_select_arg(int(ef.ff_alpha[_st].y), _cur, _diff, _t[_st], u.texture_factor, v_lit_specular, _tmp);\n";
+            s += "        vec4 _aa2 = ff_select_arg(int(ef.ff_alpha[_st].z), _cur, _diff, _t[_st], u.texture_factor, v_lit_specular, _tmp);\n";
+            s += "        vec3 _nrgb = ff_eval_rgb(_cop, _ca0, _ca1, _ca2, _cur, _diff, _t[_st], u.texture_factor);\n";
+            s += "        float _na = ff_eval_alpha(_aop, _aa0, _aa1, _aa2, _cur, _diff, _t[_st], u.texture_factor);\n";
+            s += "        if (int(ef.ff_extra[_st].z) == 5) _tmp = vec4(_nrgb, _na); else _cur = vec4(_nrgb, _na);\n";
             s += "    }\n";
             const bool has_specular = !desc.has_program_attrs && layout.specular_offset != RECOMP_D3D_FVF_ABSENT;
             s += "    shaded = _cur;\n";
@@ -3724,13 +3964,13 @@ ShaderPair getOrCreateShaderPair(RecompD3dPresenter *presenter, const RecompD3dV
     return rememberShaderPair(presenter, shader_key, {vs, fs});
 }
 
-constexpr uint32_t kPipelineCacheMagic = 0x50545035u; // "PTP5"
+constexpr uint32_t kPipelineCacheMagic = 0x50545036u; // "PTP6"
 
 std::string pipelineCachePath()
 {
     const char *dir = std::getenv("PROJECTTENSHIN_SHADER_CACHE");
     if (!dir || dir[0] == '\0') return {};
-    return std::string(dir) + "/pipelines_v5.bin";
+    return std::string(dir) + "/pipelines_v6.bin";
 }
 
 void appendPipelineCacheRecord(const PipelineKey &pkey,
@@ -6050,25 +6290,31 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
                 SDL_GPU_TEXTUREFORMAT_INVALID, SDL_GPU_TEXTUREFORMAT_D32_FLOAT, SDL_GPU_SAMPLECOUNT_1);
         }
 
-        SDL_GPUSampler *s0 = (draw.four_tap_filter || draw.has_alpha_mask ||
+        SDL_GPUSampler *s0 = (draw.has_texture && draw.texture.depth)
+            ? presenter->point_sampler
+            : ((draw.four_tap_filter || draw.has_alpha_mask ||
                 (draw.program_count && !draw.has_program_attrs && (!draw.address_u || !draw.address_v)))
-            ? presenter->filter_sampler
-            : lookupDrawSampler(presenter, draw.address_u, draw.address_v);
+                ? presenter->filter_sampler
+                : lookupDrawSampler(presenter, draw.address_u, draw.address_v,
+                                    draw.mag_filter, draw.min_filter, draw.mip_filter));
         // Like D3D11, the reflection environment map uses the draw's own sampler. GLSL binds
         // one sampler per texture, so slot 1 carries it.
         SDL_GPUSampler *s1 = (draw.program_alpha_mask || draw.stage1_alpha) ? presenter->program_mask_sampler
             : (draw.has_reflection && !draw.has_alpha_mask) ? s0
             : (use_extra_stages && draw.extra_textures[0].has_texture)
                 ? (draw.extra_textures[0].texture.depth ? presenter->point_sampler
-                   : lookupDrawSampler(presenter, draw.extra_textures[0].address_u, draw.extra_textures[0].address_v))
+                   : lookupDrawSampler(presenter, draw.extra_textures[0].address_u, draw.extra_textures[0].address_v,
+                                       draw.extra_textures[0].mag_filter, draw.extra_textures[0].min_filter, draw.extra_textures[0].mip_filter))
             : presenter->filter_sampler;
         SDL_GPUSampler *s2 = (use_extra_stages && draw.extra_textures[1].has_texture)
             ? (draw.extra_textures[1].texture.depth ? presenter->point_sampler
-               : lookupDrawSampler(presenter, draw.extra_textures[1].address_u, draw.extra_textures[1].address_v))
+               : lookupDrawSampler(presenter, draw.extra_textures[1].address_u, draw.extra_textures[1].address_v,
+                                   draw.extra_textures[1].mag_filter, draw.extra_textures[1].min_filter, draw.extra_textures[1].mip_filter))
             : presenter->filter_sampler;
         SDL_GPUSampler *s3 = (use_extra_stages && draw.extra_textures[2].has_texture)
             ? (draw.extra_textures[2].texture.depth ? presenter->point_sampler
-               : lookupDrawSampler(presenter, draw.extra_textures[2].address_u, draw.extra_textures[2].address_v))
+               : lookupDrawSampler(presenter, draw.extra_textures[2].address_u, draw.extra_textures[2].address_v,
+                                   draw.extra_textures[2].mag_filter, draw.extra_textures[2].min_filter, draw.extra_textures[2].mip_filter))
             : presenter->filter_sampler;
 
         float constants[kTransformUniformFloats];
@@ -6331,10 +6577,19 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
             ef_buf[77] = (draw.extra_textures[1].texture.linear && draw.extra_textures[1].texture.height) ? (1.0f / draw.extra_textures[1].texture.height) : 1.0f;
             ef_buf[78] = (draw.extra_textures[2].texture.linear && draw.extra_textures[2].texture.width) ? (1.0f / draw.extra_textures[2].texture.width) : 1.0f;
             ef_buf[79] = (draw.extra_textures[2].texture.linear && draw.extra_textures[2].texture.height) ? (1.0f / draw.extra_textures[2].texture.height) : 1.0f;
-            ef_buf[80] = (texture != nullptr) ? 1.0f : 0.0f;
-            ef_buf[81] = (mask_texture != nullptr) ? (draw.extra_textures[0].texture.depth ? 2.0f : 1.0f) : 0.0f;
-            ef_buf[82] = (stage2_texture != nullptr) ? (draw.extra_textures[1].texture.depth ? 2.0f : 1.0f) : 0.0f;
-            ef_buf[83] = (stage3_texture != nullptr) ? (draw.extra_textures[2].texture.depth ? 2.0f : 1.0f) : 0.0f;
+            const auto encode_tex_bound = [](SDL_GPUTexture *tex, const RecompD3dTextureDesc &td) -> float {
+                if (!tex) return 0.0f;
+                if (!td.depth) return 1.0f;
+                if (td.format_byte == RECOMP_D3D_TEXTURE_FORMAT_D16 ||
+                    td.format_byte == RECOMP_D3D_TEXTURE_FORMAT_LIN_D16) {
+                    return 3.0f;
+                }
+                return 2.0f;
+            };
+            ef_buf[80] = encode_tex_bound(texture, draw.texture);
+            ef_buf[81] = encode_tex_bound(mask_texture, draw.extra_textures[0].texture);
+            ef_buf[82] = encode_tex_bound(stage2_texture, draw.extra_textures[1].texture);
+            ef_buf[83] = encode_tex_bound(stage3_texture, draw.extra_textures[2].texture);
 
             const bool has_vcol = draw.program_count > 0u ||
                                   layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT ||
@@ -6347,7 +6602,11 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
                 ef_buf[132u + st * 4u + 0u] = static_cast<float>(draw.fixed_stages[st].alpha_op);
                 ef_buf[132u + st * 4u + 1u] = static_cast<float>(draw.fixed_stages[st].alpha_arg1);
                 ef_buf[132u + st * 4u + 2u] = static_cast<float>(draw.fixed_stages[st].alpha_arg2);
-                ef_buf[132u + st * 4u + 3u] = 0.0f;
+                ef_buf[132u + st * 4u + 3u] = ((draw.tex_alpha_kill_mask >> st) & 1u) ? 1.0f : 0.0f;
+                ef_buf[148u + st * 4u + 0u] = static_cast<float>(draw.fixed_stages[st].color_arg0);
+                ef_buf[148u + st * 4u + 1u] = static_cast<float>(draw.fixed_stages[st].alpha_arg0);
+                ef_buf[148u + st * 4u + 2u] = static_cast<float>(draw.fixed_stages[st].result_arg);
+                ef_buf[148u + st * 4u + 3u] = 0.0f;
             }
             fs_extra_size = kExtraFragmentFloats;
             bool reused_fs = false;
@@ -6609,10 +6868,12 @@ RecompD3dPresenterError recomp_d3d_presenter_destroy(
 
     // Release samplers
     for (auto &row : p->address_samplers) {
-        for (auto &s : row) {
-            if (s) {
-                SDL_ReleaseGPUSampler(p->device, s);
-                s = nullptr;
+        for (auto &col : row) {
+            for (auto &s : col) {
+                if (s) {
+                    SDL_ReleaseGPUSampler(p->device, s);
+                    s = nullptr;
+                }
             }
         }
     }

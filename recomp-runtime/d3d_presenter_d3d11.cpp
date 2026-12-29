@@ -158,6 +158,7 @@ constexpr char kDrawShaderExtraStagePrologue[] =
     "    float4 bump_lum[4];\n"
     "    float4 ff_color[4];\n"
     "    float4 ff_alpha[4];\n"
+    "    float4 ff_extra[4];\n"
     "};\n"
     "cbuffer ExtraFragmentUniforms : register(b1) {\n"
     "    ExtraFragmentData ef;\n"
@@ -168,7 +169,7 @@ constexpr char kDrawShaderExtraStagePrologue[] =
     "SamplerState stage3_sampler : register(s3);\n";
 
 constexpr char kDrawShaderFixedStageHelpers[] =
-    "float4 ff_select_arg(int arg, float4 cur, float4 diff, float4 tex, float4 tfac, float3 spec) {\n"
+    "float4 ff_select_arg(int arg, float4 cur, float4 diff, float4 tex, float4 tfac, float3 spec, float4 tmp) {\n"
     "    int base = arg & 15;\n"
     "    float4 v = cur;\n"
     "    if (base == 0) v = diff;\n"
@@ -176,11 +177,12 @@ constexpr char kDrawShaderFixedStageHelpers[] =
     "    else if (base == 2) v = tex;\n"
     "    else if (base == 3) v = tfac;\n"
     "    else if (base == 4) v = float4(spec, 1.0f);\n"
+    "    else if (base == 5) v = tmp;\n"
     "    if ((arg & 16) != 0) v = 1.0f - v;\n"
     "    if ((arg & 32) != 0) v = v.aaaa;\n"
     "    return v;\n"
     "}\n"
-    "float3 ff_eval_rgb(int op, float4 a1, float4 a2, float4 cur, float4 diff, float4 tex, float4 tfac) {\n"
+    "float3 ff_eval_rgb(int op, float4 a0, float4 a1, float4 a2, float4 cur, float4 diff, float4 tex, float4 tfac) {\n"
     "    if (op == 2) return a1.rgb;\n"
     "    if (op == 3) return a2.rgb;\n"
     "    if (op == 4) return a1.rgb * a2.rgb;\n"
@@ -202,11 +204,11 @@ constexpr char kDrawShaderFixedStageHelpers[] =
     "    if (op == 20) return saturate((1.0f - a1.a) * a2.rgb + a1.rgb);\n"
     "    if (op == 21) return saturate((1.0f - a1.rgb) * a2.rgb + a1.aaa);\n"
     "    if (op == 22) return saturate(dot(a1.rgb * 2.0f - 1.0f, a2.rgb * 2.0f - 1.0f)).xxx;\n"
-    "    if (op == 23) return saturate(cur.rgb + a1.rgb * a2.rgb);\n"
-    "    if (op == 24) return lerp(a2.rgb, a1.rgb, cur.rgb);\n"
+    "    if (op == 23) return saturate(a0.rgb + a1.rgb * a2.rgb);\n"
+    "    if (op == 24) return lerp(a2.rgb, a1.rgb, a0.rgb);\n"
     "    return a1.rgb * a2.rgb;\n"
     "}\n"
-    "float ff_eval_alpha(int op, float4 a1, float4 a2, float4 cur, float4 diff, float4 tex, float4 tfac) {\n"
+    "float ff_eval_alpha(int op, float4 a0, float4 a1, float4 a2, float4 cur, float4 diff, float4 tex, float4 tfac) {\n"
     "    if (op <= 1) return cur.a;\n"
     "    if (op == 2) return a1.a;\n"
     "    if (op == 3) return a2.a;\n"
@@ -223,6 +225,8 @@ constexpr char kDrawShaderFixedStageHelpers[] =
     "    if (op == 14) return lerp(a2.a, a1.a, tex.a);\n"
     "    if (op == 15) return lerp(a2.a, a1.a, tfac.a);\n"
     "    if (op == 16) return saturate(a1.a + a2.a * (1.0f - tex.a));\n"
+    "    if (op == 23) return saturate(a0.a + a1.a * a2.a);\n"
+    "    if (op == 24) return lerp(a2.a, a1.a, a0.a);\n"
     "    return a1.a * a2.a;\n"
     "}\n";
 
@@ -584,7 +588,7 @@ void releaseCom(T *&object)
    Revisit the bound if another scene exceeds it and causes compilation churn. */
 constexpr uint32_t kDrawPipelineSlots = 64u;
 constexpr uint32_t kTexTransformFloats = 104u;
-constexpr uint32_t kExtraFragmentFloats = 148u;
+constexpr uint32_t kExtraFragmentFloats = 164u;
 
 struct DrawPipeline {
     uint32_t fvf;
@@ -698,6 +702,7 @@ struct RenderTargetEntry {
 struct DepthTargetEntry {
     RecompD3dTextureDesc desc;
     ID3D11DepthStencilView *view;
+    ID3D11ShaderResourceView *sample_view;
     bool host_main;  // created at the scaled/MSAA main target size
     uint64_t bytes;
 };
@@ -788,8 +793,9 @@ struct RecompD3dPresenter {
     std::vector<DepthTargetEntry> depth_targets;
     uint64_t target_bytes = 0u;
     ID3D11SamplerState *draw_sampler = nullptr;
-    ID3D11SamplerState *address_samplers[4][4]{};
+    ID3D11SamplerState *address_samplers[4][4][4]{};
     ID3D11SamplerState *filter_sampler = nullptr;
+    ID3D11SamplerState *point_sampler = nullptr;
     ID3D11SamplerState *program_mask_sampler = nullptr;
     bool draw_shared_ready = false;
     bool draw_shared_failed = false;
@@ -1054,15 +1060,19 @@ void releaseGraphics(RecompD3dPresenter *presenter, bool keep_device = false)
     }
     presenter->render_targets.clear();
     for (uint32_t i = 0u; i < presenter->depth_targets.size(); ++i) {
+        releaseCom(presenter->depth_targets[i].sample_view);
         releaseCom(presenter->depth_targets[i].view);
     }
     presenter->depth_targets.clear();
     presenter->target_bytes = 0u;
     releaseCom(presenter->draw_sampler);
     for (auto &row : presenter->address_samplers) {
-        for (auto &sampler : row) releaseCom(sampler);
+        for (auto &col : row) {
+            for (auto &sampler : col) releaseCom(sampler);
+        }
     }
     releaseCom(presenter->filter_sampler);
+    releaseCom(presenter->point_sampler);
     releaseCom(presenter->program_mask_sampler);
     releaseCom(presenter->water_sampler);
     presenter->draw_vertex_capacity = 0u;
@@ -1424,6 +1434,7 @@ void releaseMainTargets(RecompD3dPresenter *presenter)
     }
     presenter->render_targets.clear();
     for (uint32_t i = 0u; i < presenter->depth_targets.size(); ++i) {
+        releaseCom(presenter->depth_targets[i].sample_view);
         releaseCom(presenter->depth_targets[i].view);
     }
     presenter->depth_targets.clear();
@@ -1499,34 +1510,45 @@ RecompD3dPresenterError lookupDepthTarget(
     if (target.no_depth) {
         return RECOMP_D3D_PRESENTER_OK;
     }
-    const RecompD3dTextureDesc &desc = target.depth;
-    const uint32_t width = target.custom_depth
-        ? desc.width : presenter->config.width;
-    const uint32_t height = target.custom_depth
-        ? desc.height : presenter->config.height;
-    if (width != color_width || height != color_height) {
-        std::fprintf(stderr,
-            "recomp d3d presenter: target size mismatch "
-            "color=0x%08X fmt=0x%02X size=%ux%u "
-            "depth=0x%08X fmt=0x%02X size=%ux%u custom_depth=%d\n",
-            target.color.data, target.color.format_byte, color_width, color_height,
-            desc.data, desc.format_byte, width, height,
-            target.custom_depth ? 1 : 0);
-        return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
-    }
-    if (!target.custom_depth) {
+    if (!target.custom_depth && !target.offscreen) {
+        if (presenter->config.width != color_width || presenter->config.height != color_height) {
+            return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        }
         view = presenter->depth_view;
         return RECOMP_D3D_PRESENTER_OK;
     }
-    if (!desc.depth || desc.data == 0u || width == 0u || height == 0u ||
-        width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-        height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-        (desc.format_byte != 0x2au && desc.format_byte != 0x2eu)) {
-        std::fprintf(stderr,
-            "recomp d3d presenter: unsupported depth target data=0x%08X "
-            "fmt=0x%02X size=%ux%u depth=%d\n",
-            desc.data, desc.format_byte, width, height, desc.depth ? 1 : 0);
-        return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+
+    RecompD3dTextureDesc desc = target.depth;
+    uint32_t width = desc.width;
+    uint32_t height = desc.height;
+    if (!target.custom_depth) {
+        /* Offscreen color target paired with Xbox's default depth buffer (e.g.
+           PDO's 512x384 linear R5G6B5 scene target): allocate a matching 1x
+           offscreen depth-stencil buffer so 3D depth testing/clearing works. */
+        desc = RecompD3dTextureDesc{};
+        desc.data = 0u;
+        desc.format_byte = RECOMP_D3D_TEXTURE_FORMAT_D24S8;
+        desc.width = color_width;
+        desc.height = color_height;
+        desc.depth = true;
+        width = color_width;
+        height = color_height;
+    } else {
+        if (!desc.depth || desc.data == 0u || width == 0u || height == 0u ||
+            width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            width < color_width || height < color_height ||
+            (desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_D24S8 &&
+             desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_LIN_D24S8 &&
+             desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_D16 &&
+             desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_LIN_D16)) {
+            std::fprintf(stderr,
+                "recomp d3d presenter: unsupported depth target data=0x%08X "
+                "fmt=0x%02X size=%ux%u color=%ux%u depth=%d\n",
+                desc.data, desc.format_byte, width, height, color_width, color_height,
+                desc.depth ? 1 : 0);
+            return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+        }
     }
     /* A custom depth bound with the main target must match its host size and samples. */
     const bool host_main = !target.offscreen &&
@@ -1534,6 +1556,7 @@ RecompD3dPresenterError lookupDepthTarget(
     const uint32_t host_width = host_main ? mainWidth(presenter) : width;
     const uint32_t host_height = host_main ? mainHeight(presenter) : height;
     const uint32_t samples = host_main ? presenter->msaa : 1u;
+    const bool sampleable = !host_main && target.custom_depth;
     for (uint32_t i = 0u; i < presenter->depth_targets.size(); ++i) {
         const DepthTargetEntry &entry = presenter->depth_targets[i];
         if (entry.desc.data == desc.data &&
@@ -1552,24 +1575,40 @@ RecompD3dPresenterError lookupDepthTarget(
         return RECOMP_D3D_PRESENTER_OUT_OF_MEMORY;
     }
 
+    const bool is_d16 = (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_D16 ||
+                         desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_LIN_D16);
     D3D11_TEXTURE2D_DESC texture_desc{};
     texture_desc.Width = host_width;
     texture_desc.Height = host_height;
     texture_desc.MipLevels = 1u;
     texture_desc.ArraySize = 1u;
-    texture_desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    texture_desc.Format = sampleable
+        ? (is_d16 ? DXGI_FORMAT_R16_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS)
+        : (is_d16 ? DXGI_FORMAT_D16_UNORM : DXGI_FORMAT_D24_UNORM_S8_UINT);
     texture_desc.SampleDesc.Count = samples;
     texture_desc.Usage = D3D11_USAGE_DEFAULT;
-    texture_desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    texture_desc.BindFlags = D3D11_BIND_DEPTH_STENCIL | (sampleable ? D3D11_BIND_SHADER_RESOURCE : 0u);
     ID3D11Texture2D *texture = nullptr;
+    ID3D11ShaderResourceView *sample_view = nullptr;
     HRESULT result = presenter->device->CreateTexture2D(
         &texture_desc, nullptr, &texture);
     if (SUCCEEDED(result)) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc{};
+        dsv_desc.Format = is_d16 ? DXGI_FORMAT_D16_UNORM : DXGI_FORMAT_D24_UNORM_S8_UINT;
+        dsv_desc.ViewDimension = samples > 1u ? D3D11_DSV_DIMENSION_TEXTURE2DMS : D3D11_DSV_DIMENSION_TEXTURE2D;
         result = presenter->device->CreateDepthStencilView(
-            texture, nullptr, &view);
+            texture, &dsv_desc, &view);
+    }
+    if (SUCCEEDED(result) && sampleable) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+        srv_desc.Format = is_d16 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srv_desc.Texture2D.MipLevels = 1u;
+        result = presenter->device->CreateShaderResourceView(texture, &srv_desc, &sample_view);
     }
     releaseCom(texture);
     if (FAILED(result)) {
+        releaseCom(sample_view);
         releaseCom(view);
         std::fprintf(stderr,
             "recomp d3d presenter: depth target create failed "
@@ -1579,8 +1618,9 @@ RecompD3dPresenterError lookupDepthTarget(
         return RECOMP_D3D_PRESENTER_HOST_FAILURE;
     }
     try {
-        presenter->depth_targets.push_back({desc, view, host_main, bytes});
+        presenter->depth_targets.push_back({desc, view, sample_view, host_main, bytes});
     } catch (const std::bad_alloc &) {
+        releaseCom(sample_view);
         releaseCom(view);
         return RECOMP_D3D_PRESENTER_OUT_OF_MEMORY;
     }
@@ -1608,7 +1648,15 @@ RecompD3dPresenterError bindTarget(
             desc.width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
             desc.height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
             (desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_A8R8G8B8 &&
-             desc.format_byte != 0x12u)) {
+             desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_X8R8G8B8 &&
+             desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_R5G6B5 &&
+             desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_A1R5G5B5 &&
+             desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_A4R4G4B4 &&
+             desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_LIN_A8R8G8B8 &&
+             desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_LIN_X8R8G8B8 &&
+             desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_LIN_R5G6B5 &&
+             desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_LIN_A1R5G5B5 &&
+             desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_LIN_A4R4G4B4)) {
             std::fprintf(stderr,
                 "recomp d3d presenter: unsupported target data=0x%08X "
                 "fmt=0x%02X size=%ux%u no_depth=%d\n",
@@ -1915,6 +1963,7 @@ bool drawShaderSource(
                  "    float2 _uv1 = input.tc1.xy / (abs(input.tc1.w) > 1e-6f ? input.tc1.w : 1.0f);\n"
                  "    float2 _uv2 = input.tc2.xy / (abs(input.tc2.w) > 1e-6f ? input.tc2.w : 1.0f);\n"
                  "    float2 _uv3 = input.tc3.xy / (abs(input.tc3.w) > 1e-6f ? input.tc3.w : 1.0f);\n"
+                 "    float _tb[4] = { ef.tex_bound.x, ef.tex_bound.y, ef.tex_bound.z, ef.tex_bound.w };\n"
                  "    float4 _t[4];\n"
                  "    _t[0] = ef.tex_bound.x > 0.5f ? guest_texture.Sample(guest_sampler, _uv0 * ef.tex_scale_01.xy) : float4(1, 1, 1, 1);\n"
                  "    _t[1] = ef.tex_bound.y > 0.5f ? alpha_mask.Sample(mask_sampler, _uv1 * ef.tex_scale_01.zw) : float4(1, 1, 1, 1);\n"
@@ -1922,17 +1971,21 @@ bool drawShaderSource(
                  "    _t[3] = ef.tex_bound.w > 0.5f ? stage3_tex.Sample(stage3_sampler, _uv3 * ef.tex_scale_23.zw) : float4(1, 1, 1, 1);\n"
                  "    float4 _diff = (ef.ff_color[0].w > 0.5f) ? input.color : float4(1, 1, 1, 1);\n"
                  "    float4 _cur = _diff;\n"
+                 "    float4 _tmp = float4(0, 0, 0, 0);\n"
                  "    [unroll] for (int _st = 0; _st < 4; ++_st) {\n"
                  "        int _cop = (int)ef.ff_color[_st].x;\n"
                  "        if (_cop <= 1) break;\n"
-                 "        float4 _ca1 = ff_select_arg((int)ef.ff_color[_st].y, _cur, _diff, _t[_st], texture_factor, input.lit_specular);\n"
-                 "        float4 _ca2 = ff_select_arg((int)ef.ff_color[_st].z, _cur, _diff, _t[_st], texture_factor, input.lit_specular);\n"
+                 "        if (ef.ff_alpha[_st].w > 0.5f && _tb[_st] > 0.5f && _t[_st].a < (0.5f / 255.0f)) discard;\n"
+                 "        float4 _ca0 = ff_select_arg((int)ef.ff_extra[_st].x, _cur, _diff, _t[_st], texture_factor, input.lit_specular, _tmp);\n"
+                 "        float4 _ca1 = ff_select_arg((int)ef.ff_color[_st].y, _cur, _diff, _t[_st], texture_factor, input.lit_specular, _tmp);\n"
+                 "        float4 _ca2 = ff_select_arg((int)ef.ff_color[_st].z, _cur, _diff, _t[_st], texture_factor, input.lit_specular, _tmp);\n"
                  "        int _aop = (int)ef.ff_alpha[_st].x;\n"
-                 "        float4 _aa1 = ff_select_arg((int)ef.ff_alpha[_st].y, _cur, _diff, _t[_st], texture_factor, input.lit_specular);\n"
-                 "        float4 _aa2 = ff_select_arg((int)ef.ff_alpha[_st].z, _cur, _diff, _t[_st], texture_factor, input.lit_specular);\n"
-                 "        float3 _nrgb = ff_eval_rgb(_cop, _ca1, _ca2, _cur, _diff, _t[_st], texture_factor);\n"
-                 "        float _na = ff_eval_alpha(_aop, _aa1, _aa2, _cur, _diff, _t[_st], texture_factor);\n"
-                 "        _cur = float4(_nrgb, _na);\n"
+                 "        float4 _aa0 = ff_select_arg((int)ef.ff_extra[_st].y, _cur, _diff, _t[_st], texture_factor, input.lit_specular, _tmp);\n"
+                 "        float4 _aa1 = ff_select_arg((int)ef.ff_alpha[_st].y, _cur, _diff, _t[_st], texture_factor, input.lit_specular, _tmp);\n"
+                 "        float4 _aa2 = ff_select_arg((int)ef.ff_alpha[_st].z, _cur, _diff, _t[_st], texture_factor, input.lit_specular, _tmp);\n"
+                 "        float3 _nrgb = ff_eval_rgb(_cop, _ca0, _ca1, _ca2, _cur, _diff, _t[_st], texture_factor);\n"
+                 "        float _na = ff_eval_alpha(_aop, _aa0, _aa1, _aa2, _cur, _diff, _t[_st], texture_factor);\n"
+                 "        if ((int)ef.ff_extra[_st].z == 5) _tmp = float4(_nrgb, _na); else _cur = float4(_nrgb, _na);\n"
                  "    }\n"
                  "    shaded = _cur;\n"
                  "    if (directional_flags.w > 0.5f) shaded.rgb += input.lit_specular;\n"
@@ -2055,6 +2108,11 @@ bool drawShaderSource(
                 "        else if (_tci_mode == 0x00030000u) {\n"
                 "            float3 _vdir = dot(_cam_pos, _cam_pos) > 0.0f ? normalize(_cam_pos) : float3(0.0f, 0.0f, 1.0f);\n"
                 "            _src_tc = float4(reflect(_vdir, _cam_nrm), 1.0f);\n"
+                "        } else if (_tci_mode == 0x00040000u) {\n"
+                "            float3 _vdir = dot(_cam_pos, _cam_pos) > 0.0f ? normalize(_cam_pos) : float3(0.0f, 0.0f, 1.0f);\n"
+                "            float3 _r = reflect(_vdir, _cam_nrm);\n"
+                "            float _m = 2.0f * sqrt(_r.x * _r.x + _r.y * _r.y + (_r.z - 1.0f) * (_r.z - 1.0f));\n"
+                "            _src_tc = float4(_m > 1e-6f ? float2(_r.x / _m + 0.5f, -_r.y / _m + 0.5f) : float2(0.5f, 0.5f), 0.0f, 1.0f);\n"
                 "        }\n"
                 "        uint _tf = (uint)tt.tex_flags[_s];\n"
                 "        uint _cnt = _tf & 255u;\n"
@@ -2095,10 +2153,11 @@ bool drawShaderSource(
             ps_code += ps_body;
         } else {
             ps_code +=
-                "    float2 _uv0 = input.tc0.xy / (abs(input.tc0.w) > 1e-6f ? input.tc0.w : 1.0f);\n"
+                "    float2 _uv0 = clamp(input.tc0.xy / (abs(input.tc0.w) > 1e-6f ? input.tc0.w : 1.0f), texcoord_clamp.xy, texcoord_clamp.zw);\n"
                 "    float2 _uv1 = input.tc1.xy / (abs(input.tc1.w) > 1e-6f ? input.tc1.w : 1.0f);\n"
                 "    float2 _uv2 = input.tc2.xy / (abs(input.tc2.w) > 1e-6f ? input.tc2.w : 1.0f);\n"
                 "    float2 _uv3 = input.tc3.xy / (abs(input.tc3.w) > 1e-6f ? input.tc3.w : 1.0f);\n"
+                "    float _tb[4] = { ef.tex_bound.x, ef.tex_bound.y, ef.tex_bound.z, ef.tex_bound.w };\n"
                 "    float4 _t[4];\n"
                 "    _t[0] = ef.tex_bound.x > 0.5f ? guest_texture.Sample(guest_sampler, _uv0 * ef.tex_scale_01.xy) : float4(1, 1, 1, 1);\n"
                 "    _t[1] = ef.tex_bound.y > 0.5f ? alpha_mask.Sample(mask_sampler, _uv1 * ef.tex_scale_01.zw) : float4(1, 1, 1, 1);\n"
@@ -2106,17 +2165,21 @@ bool drawShaderSource(
                 "    _t[3] = ef.tex_bound.w > 0.5f ? stage3_tex.Sample(stage3_sampler, _uv3 * ef.tex_scale_23.zw) : float4(1, 1, 1, 1);\n"
                 "    float4 _diff = (ef.ff_color[0].w > 0.5f) ? input.color : float4(1, 1, 1, 1);\n"
                 "    float4 _cur = _diff;\n"
+                "    float4 _tmp = float4(0, 0, 0, 0);\n"
                 "    [unroll] for (int _st = 0; _st < 4; ++_st) {\n"
                 "        int _cop = (int)ef.ff_color[_st].x;\n"
                 "        if (_cop <= 1) break;\n"
-                "        float4 _ca1 = ff_select_arg((int)ef.ff_color[_st].y, _cur, _diff, _t[_st], texture_factor, input.lit_specular);\n"
-                "        float4 _ca2 = ff_select_arg((int)ef.ff_color[_st].z, _cur, _diff, _t[_st], texture_factor, input.lit_specular);\n"
+                "        if (ef.ff_alpha[_st].w > 0.5f && _tb[_st] > 0.5f && _t[_st].a < (0.5f / 255.0f)) discard;\n"
+                "        float4 _ca0 = ff_select_arg((int)ef.ff_extra[_st].x, _cur, _diff, _t[_st], texture_factor, input.lit_specular, _tmp);\n"
+                "        float4 _ca1 = ff_select_arg((int)ef.ff_color[_st].y, _cur, _diff, _t[_st], texture_factor, input.lit_specular, _tmp);\n"
+                "        float4 _ca2 = ff_select_arg((int)ef.ff_color[_st].z, _cur, _diff, _t[_st], texture_factor, input.lit_specular, _tmp);\n"
                 "        int _aop = (int)ef.ff_alpha[_st].x;\n"
-                "        float4 _aa1 = ff_select_arg((int)ef.ff_alpha[_st].y, _cur, _diff, _t[_st], texture_factor, input.lit_specular);\n"
-                "        float4 _aa2 = ff_select_arg((int)ef.ff_alpha[_st].z, _cur, _diff, _t[_st], texture_factor, input.lit_specular);\n"
-                "        float3 _nrgb = ff_eval_rgb(_cop, _ca1, _ca2, _cur, _diff, _t[_st], texture_factor);\n"
-                "        float _na = ff_eval_alpha(_aop, _aa1, _aa2, _cur, _diff, _t[_st], texture_factor);\n"
-                "        _cur = float4(_nrgb, _na);\n"
+                "        float4 _aa0 = ff_select_arg((int)ef.ff_extra[_st].y, _cur, _diff, _t[_st], texture_factor, input.lit_specular, _tmp);\n"
+                "        float4 _aa1 = ff_select_arg((int)ef.ff_alpha[_st].y, _cur, _diff, _t[_st], texture_factor, input.lit_specular, _tmp);\n"
+                "        float4 _aa2 = ff_select_arg((int)ef.ff_alpha[_st].z, _cur, _diff, _t[_st], texture_factor, input.lit_specular, _tmp);\n"
+                "        float3 _nrgb = ff_eval_rgb(_cop, _ca0, _ca1, _ca2, _cur, _diff, _t[_st], texture_factor);\n"
+                "        float _na = ff_eval_alpha(_aop, _aa0, _aa1, _aa2, _cur, _diff, _t[_st], texture_factor);\n"
+                "        if ((int)ef.ff_extra[_st].z == 5) _tmp = float4(_nrgb, _na); else _cur = float4(_nrgb, _na);\n"
                 "    }\n"
                 "    shaded = _cur;\n"
                 "    if (directional_flags.w > 0.5f) shaded.rgb += input.lit_specular;\n"
@@ -2500,6 +2563,14 @@ bool ensureSharedDrawState(RecompD3dPresenter *presenter)
         &sampler_desc, &presenter->filter_sampler);
     if (FAILED(result)) return false;
 
+    sampler_desc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sampler_desc.AddressU = sampler_desc.AddressV = sampler_desc.AddressW =
+        D3D11_TEXTURE_ADDRESS_CLAMP;
+    result = presenter->device->CreateSamplerState(
+        &sampler_desc, &presenter->point_sampler);
+    if (FAILED(result)) return false;
+
+    sampler_desc.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
     sampler_desc.AddressU = sampler_desc.AddressV = sampler_desc.AddressW =
         D3D11_TEXTURE_ADDRESS_WRAP;
     result = presenter->device->CreateSamplerState(
@@ -2894,6 +2965,22 @@ DXGI_FORMAT hostTextureFormat(uint32_t format_byte)
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8L8:
     case RECOMP_D3D_TEXTURE_FORMAT_V8U8:
     case RECOMP_D3D_TEXTURE_FORMAT_A8B8G8R8:
+    case RECOMP_D3D_TEXTURE_FORMAT_B8G8R8A8:
+    case RECOMP_D3D_TEXTURE_FORMAT_R8G8B8A8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8B8G8R8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_B8G8R8A8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_R8G8B8A8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_R8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_G8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_R8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_L6V5U5:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_L6V5U5:
+    case RECOMP_D3D_TEXTURE_FORMAT_L16:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_L16:
+    case RECOMP_D3D_TEXTURE_FORMAT_V16U16:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_V16U16:
+    case RECOMP_D3D_TEXTURE_FORMAT_YUY2:
+    case RECOMP_D3D_TEXTURE_FORMAT_UYVY:
         return DXGI_FORMAT_B8G8R8A8_UNORM;
     case RECOMP_D3D_TEXTURE_FORMAT_A8:
         return DXGI_FORMAT_A8_UNORM;
@@ -2915,6 +3002,16 @@ bool isLinearTextureFormat(uint32_t format_byte)
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_X8R8G8B8:
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8:
     case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8L8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8B8G8R8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_B8G8R8A8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_R8G8B8A8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_R8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_G8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_L6V5U5:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_L16:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_V16U16:
+    case RECOMP_D3D_TEXTURE_FORMAT_YUY2:
+    case RECOMP_D3D_TEXTURE_FORMAT_UYVY:
         return true;
     default:
         return false;
@@ -2936,6 +3033,12 @@ bool isSwizzledTextureFormat(uint32_t format_byte)
     case RECOMP_D3D_TEXTURE_FORMAT_A8L8:
     case RECOMP_D3D_TEXTURE_FORMAT_V8U8:
     case RECOMP_D3D_TEXTURE_FORMAT_A8B8G8R8:
+    case RECOMP_D3D_TEXTURE_FORMAT_B8G8R8A8:
+    case RECOMP_D3D_TEXTURE_FORMAT_R8G8B8A8:
+    case RECOMP_D3D_TEXTURE_FORMAT_R8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_L6V5U5:
+    case RECOMP_D3D_TEXTURE_FORMAT_L16:
+    case RECOMP_D3D_TEXTURE_FORMAT_V16U16:
         return true;
     default:
         return false;
@@ -2959,11 +3062,30 @@ void convertRowMajorToBgra8(uint32_t format_byte, const uint8_t *src, uint32_t t
         }
         break;
     case RECOMP_D3D_TEXTURE_FORMAT_A8B8G8R8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_A8B8G8R8:
         for (uint32_t i = 0u; i < texel_count; ++i) {
             dst[i * 4u + 0u] = src[i * 4u + 2u];
             dst[i * 4u + 1u] = src[i * 4u + 1u];
             dst[i * 4u + 2u] = src[i * 4u + 0u];
             dst[i * 4u + 3u] = src[i * 4u + 3u];
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_B8G8R8A8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_B8G8R8A8:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            dst[i * 4u + 0u] = src[i * 4u + 3u];
+            dst[i * 4u + 1u] = src[i * 4u + 2u];
+            dst[i * 4u + 2u] = src[i * 4u + 1u];
+            dst[i * 4u + 3u] = src[i * 4u + 0u];
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_R8G8B8A8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_R8G8B8A8:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            dst[i * 4u + 0u] = src[i * 4u + 1u];
+            dst[i * 4u + 1u] = src[i * 4u + 2u];
+            dst[i * 4u + 2u] = src[i * 4u + 3u];
+            dst[i * 4u + 3u] = src[i * 4u + 0u];
         }
         break;
     case RECOMP_D3D_TEXTURE_FORMAT_A4R4G4B4:
@@ -3044,6 +3166,7 @@ void convertRowMajorToBgra8(uint32_t format_byte, const uint8_t *src, uint32_t t
         }
         break;
     case RECOMP_D3D_TEXTURE_FORMAT_V8U8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_G8B8:
         for (uint32_t i = 0u; i < texel_count; ++i) {
             const uint8_t u = static_cast<uint8_t>(src[i * 2u] + 128u);
             const uint8_t v = static_cast<uint8_t>(src[i * 2u + 1u] + 128u);
@@ -3053,6 +3176,71 @@ void convertRowMajorToBgra8(uint32_t format_byte, const uint8_t *src, uint32_t t
             dst[i * 4u + 3u] = 0xffu;
         }
         break;
+    case RECOMP_D3D_TEXTURE_FORMAT_R8B8:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_R8B8:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            dst[i * 4u + 0u] = src[i * 2u + 0u];
+            dst[i * 4u + 1u] = 0u;
+            dst[i * 4u + 2u] = src[i * 2u + 1u];
+            dst[i * 4u + 3u] = 0xffu;
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_L6V5U5:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_L6V5U5: {
+        const auto clamp8 = [](int x) -> uint8_t { return static_cast<uint8_t>(x < 0 ? 0 : (x > 255 ? 255 : x)); };
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            const uint16_t v = static_cast<uint16_t>(src[i * 2u] | (src[i * 2u + 1u] << 8u));
+            const int8_t u_s = static_cast<int8_t>((v & 0x1fu) << 3u) >> 3;
+            const int8_t v_s = static_cast<int8_t>(((v >> 5u) & 0x1fu) << 3u) >> 3;
+            const uint8_t l = static_cast<uint8_t>((((v >> 10u) & 0x3fu) * 255u + 31u) / 63u);
+            dst[i * 4u + 0u] = l;
+            dst[i * 4u + 1u] = clamp8(v_s * 8 + 128);
+            dst[i * 4u + 2u] = clamp8(u_s * 8 + 128);
+            dst[i * 4u + 3u] = 0xffu;
+        }
+        break;
+    }
+    case RECOMP_D3D_TEXTURE_FORMAT_L16:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_L16:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            const uint8_t l = src[i * 2u + 1u];
+            dst[i * 4u + 0u] = l;
+            dst[i * 4u + 1u] = l;
+            dst[i * 4u + 2u] = l;
+            dst[i * 4u + 3u] = 0xffu;
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_V16U16:
+    case RECOMP_D3D_TEXTURE_FORMAT_LIN_V16U16:
+        for (uint32_t i = 0u; i < texel_count; ++i) {
+            const uint8_t u = static_cast<uint8_t>(src[i * 4u + 1u] + 128u);
+            const uint8_t v = static_cast<uint8_t>(src[i * 4u + 3u] + 128u);
+            dst[i * 4u + 0u] = 0xffu;
+            dst[i * 4u + 1u] = v;
+            dst[i * 4u + 2u] = u;
+            dst[i * 4u + 3u] = 0xffu;
+        }
+        break;
+    case RECOMP_D3D_TEXTURE_FORMAT_YUY2:
+    case RECOMP_D3D_TEXTURE_FORMAT_UYVY: {
+        const bool uyvy = (format_byte == RECOMP_D3D_TEXTURE_FORMAT_UYVY);
+        const auto clamp8 = [](int x) -> uint8_t { return static_cast<uint8_t>(x < 0 ? 0 : (x > 255 ? 255 : x)); };
+        for (uint32_t i = 0u; i < texel_count; i += 2u) {
+            const uint8_t *p = src + (i & ~1u) * 2u;
+            const int y0 = (uyvy ? p[1] : p[0]) - 16;
+            const int u  = (uyvy ? p[0] : p[1]) - 128;
+            const int y1 = (uyvy ? p[3] : p[2]) - 16;
+            const int v  = (uyvy ? p[2] : p[3]) - 128;
+            for (uint32_t j = 0u; j < 2u && (i + j) < texel_count; ++j) {
+                const int c = (j == 0u ? y0 : y1) * 298;
+                dst[(i + j) * 4u + 0u] = clamp8((c + 516 * u + 128) >> 8);
+                dst[(i + j) * 4u + 1u] = clamp8((c - 100 * u - 208 * v + 128) >> 8);
+                dst[(i + j) * 4u + 2u] = clamp8((c + 409 * v + 128) >> 8);
+                dst[(i + j) * 4u + 3u] = 0xffu;
+            }
+        }
+        break;
+    }
     default:
         std::memset(dst, 0xff, static_cast<size_t>(texel_count) * 4u);
         break;
@@ -3269,7 +3457,8 @@ ID3D11ShaderResourceView *lookupBackBufferTexture(
 /* Xbox D3DTADDRESS WRAP..BORDER (1..4) share D3D11's values and CLAMPTOEDGE
    clamps. The casino Zack sprite draws V 0..2 with CLAMP; wrap shows it twice. */
 ID3D11SamplerState *lookupDrawSampler(
-    RecompD3dPresenter *presenter, uint32_t address_u, uint32_t address_v)
+    RecompD3dPresenter *presenter, uint32_t address_u, uint32_t address_v,
+    uint8_t mag_filter = 0u, uint8_t min_filter = 0u, uint8_t mip_filter = 2u)
 {
     const auto host = [](uint32_t mode) {
         return mode == 5u ? D3D11_TEXTURE_ADDRESS_CLAMP : mode >= 1u && mode <= 4u
@@ -3277,12 +3466,17 @@ ID3D11SamplerState *lookupDrawSampler(
     };
     if (presenter->draw_sampler == nullptr) return nullptr;
     const D3D11_TEXTURE_ADDRESS_MODE u = host(address_u), v = host(address_v);
-    ID3D11SamplerState *&sampler = presenter->address_samplers[u - 1][v - 1];
+    const bool point = (mag_filter == 1u && min_filter == 1u);
+    const bool no_mip = (mip_filter == 0u);
+    const uint32_t fidx = (point ? 1u : 0u) | (no_mip ? 2u : 0u);
+    ID3D11SamplerState *&sampler = presenter->address_samplers[u - 1][v - 1][fidx];
     if (sampler == nullptr) {
         D3D11_SAMPLER_DESC desc{};
         presenter->draw_sampler->GetDesc(&desc);
+        desc.Filter = point ? D3D11_FILTER_MIN_MAG_MIP_POINT : D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         desc.AddressU = u;
         desc.AddressV = v;
+        desc.MaxLOD = no_mip ? 0.0f : D3D11_FLOAT32_MAX;
         if (FAILED(presenter->device->CreateSamplerState(&desc, &sampler))) {
             return presenter->draw_sampler;
         }
@@ -3311,14 +3505,6 @@ ID3D11ShaderResourceView *lookupTexture(
     const bool linear_tex = desc.linear && isLinearTextureFormat(desc.format_byte);
     const bool compressed = desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1 ||
         desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT3 || desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT5;
-    const uint32_t levels = compressed && desc.mip_levels ? desc.mip_levels : 1u;
-    if (compressed) {
-        const uint32_t span = recomp_d3d_texture_compressed_mip_span(&desc);
-        if (span == 0u || span > draw.texture_byte_count ||
-            desc.width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-            desc.height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) return nullptr;
-    }
-
     if (draw.texture_is_backbuffer) {
         ID3D11ShaderResourceView *view =
             lookupBackBufferTexture(presenter, desc, draw.texture_is_front_buffer);
@@ -3331,13 +3517,41 @@ ID3D11ShaderResourceView *lookupTexture(
         return view;
     }
 
-    if (palettized && (draw.palette_bytes == nullptr ||
-        draw.palette_byte_count != kPaletteBytes)) {
+    if (desc.depth) {
+        for (const auto &entry : presenter->depth_targets) {
+            if (entry.sample_view && entry.desc.data == desc.data &&
+                entry.desc.width == desc.width && entry.desc.height == desc.height) {
+                return entry.sample_view;
+            }
+        }
         return nullptr;
     }
 
     if (RenderTargetEntry *entry = findRenderTarget(presenter, desc)) {
         return entry->sample_view;
+    }
+
+    const bool swizzled = !linear_tex && (palettized || isSwizzledTextureFormat(desc.format_byte));
+    uint32_t swizzled_levels = 1u;
+    if (swizzled && desc.mip_levels > 1u) {
+        const uint32_t mspan = recomp_d3d_texture_swizzled_mip_span(&desc);
+        if (mspan > 0u && mspan <= draw.texture_byte_count) swizzled_levels = desc.mip_levels;
+    }
+    const uint32_t levels = compressed && desc.mip_levels ? desc.mip_levels : swizzled_levels;
+    if (compressed) {
+        const uint32_t span = recomp_d3d_texture_compressed_mip_span(&desc);
+        if (span == 0u || span > draw.texture_byte_count ||
+            desc.width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            desc.height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) return nullptr;
+    }
+
+    uint8_t padded_palette[kPaletteBytes]{};
+    if (palettized) {
+        if (draw.palette_bytes == nullptr || draw.palette_byte_count == 0u ||
+            draw.palette_byte_count > kPaletteBytes || (draw.palette_byte_count & 3u) != 0u) {
+            return nullptr;
+        }
+        std::memcpy(padded_palette, draw.palette_bytes, draw.palette_byte_count);
     }
     if (linear_tex) {
         const uint32_t bpp_bytes = desc.bits_per_pixel / 8u;
@@ -3359,7 +3573,7 @@ ID3D11ShaderResourceView *lookupTexture(
 
         if (entry.format_byte == desc.format_byte &&
             entry.width == desc.width && entry.height == desc.height && entry.mip_levels == levels &&
-            (!palettized || std::memcmp(entry.palette, draw.palette_bytes, kPaletteBytes) == 0)) {
+            (!palettized || std::memcmp(entry.palette, padded_palette, kPaletteBytes) == 0)) {
             if (fingerprinted && entry.fingerprint != fingerprint) {
                 static unsigned reported;
                 if (reported < 32u) {
@@ -3409,6 +3623,7 @@ ID3D11ShaderResourceView *lookupTexture(
     std::vector<D3D11_SUBRESOURCE_DATA> subresources(levels);
     D3D11_SUBRESOURCE_DATA &initial = subresources[0];
     std::vector<uint8_t> unswizzled;
+    std::vector<std::vector<uint8_t>> mip_buffers;
 
     if (linear_tex) {
         if (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_LIN_A8R8G8B8) {
@@ -3421,51 +3636,64 @@ ID3D11ShaderResourceView *lookupTexture(
             initial.SysMemPitch = desc.width * 4u;
         }
     } else if (palettized) {
-        const size_t texels = static_cast<size_t>(desc.width) * desc.height;
         if (desc.width == 0u || desc.height == 0u ||
             desc.width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-            desc.height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-            texels > draw.texture_byte_count) {
+            desc.height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
             return nullptr;
         }
-        std::vector<uint8_t> indices(texels);
-        if (!recomp_d3d_texture_unswizzle(
-                static_cast<const uint8_t *>(draw.texture_bytes),
-                indices.data(), desc.width, desc.height, 1u)) {
-            return nullptr;
+        const uint32_t pal_mask = (draw.palette_byte_count / 4u) - 1u;
+        uint32_t mw = desc.width, mh = desc.height;
+        size_t src_off = 0u;
+        mip_buffers.resize(levels);
+        for (uint32_t lvl = 0u; lvl < levels; ++lvl) {
+            const size_t mtexels = static_cast<size_t>(mw) * mh;
+            if (src_off + mtexels > draw.texture_byte_count) return nullptr;
+            std::vector<uint8_t> indices(mtexels);
+            if (!recomp_d3d_texture_unswizzle(
+                    static_cast<const uint8_t *>(draw.texture_bytes) + src_off,
+                    indices.data(), mw, mh, 1u)) {
+                return nullptr;
+            }
+            mip_buffers[lvl].resize(mtexels * 4u);
+            for (size_t i = 0u; i < mtexels; ++i) {
+                std::memcpy(mip_buffers[lvl].data() + i * 4u,
+                            padded_palette + (indices[i] & pal_mask) * 4u, 4u);
+            }
+            subresources[lvl].pSysMem = mip_buffers[lvl].data();
+            subresources[lvl].SysMemPitch = mw * 4u;
+            src_off += mtexels;
+            mw = mw > 1u ? mw / 2u : 1u;
+            mh = mh > 1u ? mh / 2u : 1u;
         }
-        unswizzled.resize(texels * 4u);
-        const auto *palette = static_cast<const uint8_t *>(draw.palette_bytes);
-        for (size_t i = 0u; i < texels; ++i) {
-            /* Little-endian ARGB palette words are already BGRA bytes. */
-            std::memcpy(unswizzled.data() + i * 4u, palette + indices[i] * 4u, 4u);
-        }
-        initial.pSysMem = unswizzled.data();
-        initial.SysMemPitch = desc.width * 4u;
     } else if (isSwizzledTextureFormat(desc.format_byte)) {
-        const size_t texels = static_cast<size_t>(desc.width) * desc.height;
         const uint32_t texel_bytes = desc.bits_per_pixel / 8u;
-        if (texels * texel_bytes > draw.texture_byte_count) return nullptr;
-
-        unswizzled.resize(texels * texel_bytes);
-        if (!recomp_d3d_texture_unswizzle(
-                static_cast<const uint8_t *>(draw.texture_bytes),
-                unswizzled.data(),
-                desc.width,
-                desc.height,
-                texel_bytes)) {
-            return nullptr;
-        }
-        if (desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_A8R8G8B8 &&
-            desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_A8) {
-            std::vector<uint8_t> bgra(texels * 4u);
-            convertRowMajorToBgra8(desc.format_byte, unswizzled.data(), static_cast<uint32_t>(texels), bgra.data());
-            unswizzled = std::move(bgra);
-            initial.pSysMem = unswizzled.data();
-            initial.SysMemPitch = desc.width * 4u;
-        } else {
-            initial.pSysMem = unswizzled.data();
-            initial.SysMemPitch = desc.width * texel_bytes;
+        uint32_t mw = desc.width, mh = desc.height;
+        size_t src_off = 0u;
+        mip_buffers.resize(levels);
+        for (uint32_t lvl = 0u; lvl < levels; ++lvl) {
+            const size_t mtexels = static_cast<size_t>(mw) * mh;
+            if (src_off + mtexels * texel_bytes > draw.texture_byte_count) return nullptr;
+            std::vector<uint8_t> raw(mtexels * texel_bytes);
+            if (!recomp_d3d_texture_unswizzle(
+                    static_cast<const uint8_t *>(draw.texture_bytes) + src_off,
+                    raw.data(), mw, mh, texel_bytes)) {
+                return nullptr;
+            }
+            if (desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_A8R8G8B8 &&
+                desc.format_byte != RECOMP_D3D_TEXTURE_FORMAT_A8) {
+                mip_buffers[lvl].resize(mtexels * 4u);
+                convertRowMajorToBgra8(desc.format_byte, raw.data(),
+                                       static_cast<uint32_t>(mtexels), mip_buffers[lvl].data());
+                subresources[lvl].pSysMem = mip_buffers[lvl].data();
+                subresources[lvl].SysMemPitch = mw * 4u;
+            } else {
+                mip_buffers[lvl] = std::move(raw);
+                subresources[lvl].pSysMem = mip_buffers[lvl].data();
+                subresources[lvl].SysMemPitch = mw * texel_bytes;
+            }
+            src_off += mtexels * texel_bytes;
+            mw = mw > 1u ? mw / 2u : 1u;
+            mh = mh > 1u ? mh / 2u : 1u;
         }
     } else {
         const uint32_t block_bytes = desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1 ? 8u : 16u;
@@ -3509,7 +3737,7 @@ ID3D11ShaderResourceView *lookupTexture(
     entry.width = desc.width;
     entry.height = desc.height;
     entry.mip_levels = levels;
-    if (palettized) std::memcpy(entry.palette, draw.palette_bytes, kPaletteBytes);
+    if (palettized) std::memcpy(entry.palette, padded_palette, kPaletteBytes);
     entry.fingerprint = fingerprint;
     entry.view = view;
     try {
@@ -3979,10 +4207,19 @@ RecompD3dPresenterError submitDraw(
         ef_buf[77] = (draw.extra_textures[1].texture.linear && draw.extra_textures[1].texture.height) ? (1.0f / draw.extra_textures[1].texture.height) : 1.0f;
         ef_buf[78] = (draw.extra_textures[2].texture.linear && draw.extra_textures[2].texture.width) ? (1.0f / draw.extra_textures[2].texture.width) : 1.0f;
         ef_buf[79] = (draw.extra_textures[2].texture.linear && draw.extra_textures[2].texture.height) ? (1.0f / draw.extra_textures[2].texture.height) : 1.0f;
-        ef_buf[80] = (texture_view != nullptr) ? 1.0f : 0.0f;
-        ef_buf[81] = (mask_view != nullptr) ? 1.0f : 0.0f;
-        ef_buf[82] = (stage2_view != nullptr) ? 1.0f : 0.0f;
-        ef_buf[83] = (stage3_view != nullptr) ? 1.0f : 0.0f;
+        const auto encode_tex_bound = [](ID3D11ShaderResourceView *v, const RecompD3dTextureDesc &td) -> float {
+            if (!v) return 0.0f;
+            if (!td.depth) return 1.0f;
+            if (td.format_byte == RECOMP_D3D_TEXTURE_FORMAT_D16 ||
+                td.format_byte == RECOMP_D3D_TEXTURE_FORMAT_LIN_D16) {
+                return 3.0f;
+            }
+            return 2.0f;
+        };
+        ef_buf[80] = encode_tex_bound(texture_view, draw.texture);
+        ef_buf[81] = encode_tex_bound(mask_view, draw.extra_textures[0].texture);
+        ef_buf[82] = encode_tex_bound(stage2_view, draw.extra_textures[1].texture);
+        ef_buf[83] = encode_tex_bound(stage3_view, draw.extra_textures[2].texture);
         const bool has_vcol = draw.program_count > 0u ||
                               layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT ||
                               draw.directional.enabled;
@@ -3994,7 +4231,11 @@ RecompD3dPresenterError submitDraw(
             ef_buf[132u + st * 4u + 0u] = static_cast<float>(draw.fixed_stages[st].alpha_op);
             ef_buf[132u + st * 4u + 1u] = static_cast<float>(draw.fixed_stages[st].alpha_arg1);
             ef_buf[132u + st * 4u + 2u] = static_cast<float>(draw.fixed_stages[st].alpha_arg2);
-            ef_buf[132u + st * 4u + 3u] = 0.0f;
+            ef_buf[132u + st * 4u + 3u] = ((draw.tex_alpha_kill_mask >> st) & 1u) ? 1.0f : 0.0f;
+            ef_buf[148u + st * 4u + 0u] = static_cast<float>(draw.fixed_stages[st].color_arg0);
+            ef_buf[148u + st * 4u + 1u] = static_cast<float>(draw.fixed_stages[st].alpha_arg0);
+            ef_buf[148u + st * 4u + 2u] = static_cast<float>(draw.fixed_stages[st].result_arg);
+            ef_buf[148u + st * 4u + 3u] = 0.0f;
         }
         if (!uploadBuffer(presenter, presenter->extra_fragment_buffer, ef_buf, sizeof ef_buf)) {
             return RECOMP_D3D_PRESENTER_HOST_FAILURE;
@@ -4032,18 +4273,27 @@ RecompD3dPresenterError submitDraw(
         ID3D11ShaderResourceView *views[4] = {texture_view, mask_view, stage2_view, stage3_view};
         presenter->context->PSSetShaderResources(0u, 4u, views);
         ID3D11SamplerState *samplers[4] = {
-            draw.four_tap_filter || draw.has_alpha_mask ||
-                    (draw.program_count && !draw.has_program_attrs && (!draw.address_u || !draw.address_v))
-                ? presenter->filter_sampler
-                : lookupDrawSampler(presenter, draw.address_u, draw.address_v),
+            (draw.has_texture && draw.texture.depth)
+                ? presenter->point_sampler
+                : (draw.four_tap_filter || draw.has_alpha_mask ||
+                        (draw.program_count && !draw.has_program_attrs && (!draw.address_u || !draw.address_v))
+                    ? presenter->filter_sampler
+                    : lookupDrawSampler(presenter, draw.address_u, draw.address_v,
+                                        draw.mag_filter, draw.min_filter, draw.mip_filter)),
             draw.extra_textures[0].has_texture
-                ? lookupDrawSampler(presenter, draw.extra_textures[0].address_u, draw.extra_textures[0].address_v)
+                ? (draw.extra_textures[0].texture.depth ? presenter->point_sampler
+                   : lookupDrawSampler(presenter, draw.extra_textures[0].address_u, draw.extra_textures[0].address_v,
+                                       draw.extra_textures[0].mag_filter, draw.extra_textures[0].min_filter, draw.extra_textures[0].mip_filter))
                 : presenter->filter_sampler,
             draw.extra_textures[1].has_texture
-                ? lookupDrawSampler(presenter, draw.extra_textures[1].address_u, draw.extra_textures[1].address_v)
+                ? (draw.extra_textures[1].texture.depth ? presenter->point_sampler
+                   : lookupDrawSampler(presenter, draw.extra_textures[1].address_u, draw.extra_textures[1].address_v,
+                                       draw.extra_textures[1].mag_filter, draw.extra_textures[1].min_filter, draw.extra_textures[1].mip_filter))
                 : presenter->filter_sampler,
             draw.extra_textures[2].has_texture
-                ? lookupDrawSampler(presenter, draw.extra_textures[2].address_u, draw.extra_textures[2].address_v)
+                ? (draw.extra_textures[2].texture.depth ? presenter->point_sampler
+                   : lookupDrawSampler(presenter, draw.extra_textures[2].address_u, draw.extra_textures[2].address_v,
+                                       draw.extra_textures[2].mag_filter, draw.extra_textures[2].min_filter, draw.extra_textures[2].mip_filter))
                 : presenter->filter_sampler};
         presenter->context->PSSetSamplers(0u, 4u, samplers);
     } else {

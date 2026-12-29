@@ -152,20 +152,27 @@ typedef struct RecompD3dStageTexture {
     RecompD3dTextureDesc texture;
     uint32_t address_u;
     uint32_t address_v;
+    uint8_t mag_filter;
+    uint8_t min_filter;
+    uint8_t mip_filter;
+    bool alpha_kill;
     const void *texture_bytes;
     uint32_t texture_byte_count;
     const void *palette_bytes;
     uint32_t palette_byte_count;
 } RecompD3dStageTexture;
 
-/* Fixed-function texture stage state (COLOROP/ARG1/ARG2, ALPHAOP/ARG1/ARG2). */
+/* Fixed-function texture stage state (COLOROP/ARG0..2, ALPHAOP/ARG0..2, RESULTARG). */
 typedef struct RecompD3dFixedStage {
     uint32_t color_op;
+    uint32_t color_arg0;
     uint32_t color_arg1;
     uint32_t color_arg2;
     uint32_t alpha_op;
+    uint32_t alpha_arg0;
     uint32_t alpha_arg1;
     uint32_t alpha_arg2;
+    uint32_t result_arg;
 } RecompD3dFixedStage;
 
 /* Xbox NV2A register-combiner pixel shader (D3DPIXELSHADERDEF + live constants). */
@@ -265,6 +272,9 @@ typedef struct RecompD3dPresenterDrawCommand {
     bool has_texture;
     /* Guest D3DTADDRESS U/V for the texture's stage; 0 (unknown) wraps. */
     uint32_t address_u, address_v;
+    uint8_t mag_filter, min_filter, mip_filter;
+    /* Per-stage D3DTSS_ALPHAKILL bitmask (bit s = discard when tex[s].a == 0). */
+    uint8_t tex_alpha_kill_mask;
     /* Storage aliases the current guest backbuffer, whose pixels are host-owned. */
     bool texture_is_backbuffer;
     /* GetBackBuffer(-1): the frame Present last showed, not the one in progress. */

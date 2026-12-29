@@ -170,6 +170,7 @@ bool recomp_d3d_texture_describe(
     if (desc.mip_levels == 0u) {
         desc.mip_levels = 1u;
     }
+    desc.cubemap = (format_dword & 0x00000004u) != 0u;
     /* The guest's format descriptor packs bits-per-pixel into bits 2-5 and
        flags render-target and depth capability above them. */
     desc.bits_per_pixel = descriptor_byte & 0x3cu;
@@ -240,6 +241,42 @@ uint32_t recomp_d3d_texture_compressed_mip_span(
         const uint64_t level_bytes = blocks_wide * blocks_high * block_bytes;
 
         total += level_bytes;
+        if (total > UINT32_MAX) {
+            return 0u;
+        }
+    }
+    return (uint32_t)total;
+}
+
+uint32_t recomp_d3d_texture_swizzled_mip_span(
+    const RecompD3dTextureDesc *desc,
+    uint32_t bytes_per_texel)
+{
+    uint32_t levels;
+    uint32_t max_dim;
+    uint32_t max_levels = 1u;
+    uint64_t total = 0u;
+    uint32_t level;
+
+    if (desc == NULL || bytes_per_texel == 0u || bytes_per_texel > 4u ||
+        !is_power_of_two(desc->width) || !is_power_of_two(desc->height)) {
+        return 0u;
+    }
+    levels = desc->mip_levels == 0u ? 1u : desc->mip_levels;
+    max_dim = desc->width > desc->height ? desc->width : desc->height;
+    while (max_dim > 1u) {
+        max_dim >>= 1u;
+        ++max_levels;
+    }
+    if (levels > max_levels) {
+        levels = max_levels;
+    }
+    for (level = 0u; level < levels; ++level) {
+        const uint32_t shifted_width = desc->width >> level;
+        const uint32_t shifted_height = desc->height >> level;
+        const uint32_t width = shifted_width == 0u ? 1u : shifted_width;
+        const uint32_t height = shifted_height == 0u ? 1u : shifted_height;
+        total += (uint64_t)width * height * bytes_per_texel;
         if (total > UINT32_MAX) {
             return 0u;
         }
