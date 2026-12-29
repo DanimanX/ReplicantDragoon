@@ -1,0 +1,168 @@
+--- a/src/gpu/vulkan/SDL_gpu_vulkan.c
++++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
+@@ -1219,6 +1219,11 @@
+     SDL_Mutex *descriptorSetLayoutFetchLock;
+     SDL_Mutex *windowLock;
+ 
++    VkPipelineCache pipelineCache;
++    SDL_Mutex *pipelineCacheLock;
++    SDL_AtomicInt pipelineCacheDirty;
++    SDL_AtomicInt pipelineCacheCreates;
++
+     // We don't want transfer commands to block each other,
+     // but we want all transfers to block during defrag.
+     SDL_RWLock *defragLock;
+@@ -4965,6 +4970,56 @@
+     return true;
+ }
+ 
++static bool VULKAN_INTERNAL_GetPipelineCachePath(char *out, size_t cap)
++{
++    const char *dir = SDL_getenv("REPLICANTDRAGOON_SHADER_CACHE");
++    if (!dir || dir[0] == '\0') {
++        dir = SDL_getenv("PROJECTTENSHIN_SHADER_CACHE");
++    }
++    if (!dir || dir[0] == '\0') {
++        return false;
++    }
++    SDL_snprintf(out, cap, "%s/vk_pipeline_cache.bin", dir);
++    return true;
++}
++
++static void VULKAN_INTERNAL_SavePipelineCache(VulkanRenderer *renderer)
++{
++    char path[1024];
++    char tmp_path[1040];
++    size_t dataSize = 0;
++    void *data = NULL;
++    VkResult res;
++
++    if (!renderer || renderer->pipelineCache == VK_NULL_HANDLE || !renderer->vkGetPipelineCacheData) {
++        return;
++    }
++    if (!VULKAN_INTERNAL_GetPipelineCachePath(path, sizeof(path))) {
++        return;
++    }
++    SDL_LockMutex(renderer->pipelineCacheLock);
++    if (!SDL_GetAtomicInt(&renderer->pipelineCacheDirty)) {
++        SDL_UnlockMutex(renderer->pipelineCacheLock);
++        return;
++    }
++    res = renderer->vkGetPipelineCacheData(renderer->logicalDevice, renderer->pipelineCache, &dataSize, NULL);
++    if (res == VK_SUCCESS && dataSize > 0 && dataSize <= (64u * 1024u * 1024u)) {
++        data = SDL_malloc(dataSize);
++        if (data) {
++            res = renderer->vkGetPipelineCacheData(renderer->logicalDevice, renderer->pipelineCache, &dataSize, data);
++            if (res == VK_SUCCESS && dataSize > 0) {
++                SDL_snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
++                if (SDL_SaveFile(tmp_path, data, dataSize)) {
++                    SDL_RenamePath(tmp_path, path);
++                    SDL_SetAtomicInt(&renderer->pipelineCacheDirty, 0);
++                }
++            }
++            SDL_free(data);
++        }
++    }
++    SDL_UnlockMutex(renderer->pipelineCacheLock);
++}
++
+ static void VULKAN_DestroyDevice(
+     SDL_GPUDevice *device)
+ {
+@@ -5049,6 +5104,16 @@
+     SDL_free(renderer->framebuffersToDestroy);
+     SDL_free(renderer->allocationsToDefrag);
+ 
++    VULKAN_INTERNAL_SavePipelineCache(renderer);
++    if (renderer->pipelineCache != VK_NULL_HANDLE && renderer->vkDestroyPipelineCache) {
++        renderer->vkDestroyPipelineCache(renderer->logicalDevice, renderer->pipelineCache, NULL);
++        renderer->pipelineCache = VK_NULL_HANDLE;
++    }
++    if (renderer->pipelineCacheLock) {
++        SDL_DestroyMutex(renderer->pipelineCacheLock);
++        renderer->pipelineCacheLock = NULL;
++    }
++
+     SDL_DestroyMutex(renderer->allocatorLock);
+     SDL_DestroyMutex(renderer->disposeLock);
+     SDL_DestroyMutex(renderer->submitLock);
+@@ -6608,15 +6673,21 @@
+     vkPipelineCreateInfo.basePipelineHandle = VK_NULL_HANDLE;
+     vkPipelineCreateInfo.basePipelineIndex = 0;
+ 
+-    // TODO: enable pipeline caching
+     vulkanResult = renderer->vkCreateGraphicsPipelines(
+         renderer->logicalDevice,
+-        VK_NULL_HANDLE,
++        renderer->pipelineCache,
+         1,
+         &vkPipelineCreateInfo,
+         NULL,
+         &graphicsPipeline->pipeline);
+ 
++    if (vulkanResult == VK_SUCCESS && renderer->pipelineCache != VK_NULL_HANDLE) {
++        SDL_SetAtomicInt(&renderer->pipelineCacheDirty, 1);
++        if ((SDL_AddAtomicInt(&renderer->pipelineCacheCreates, 1) & 31) == 31) {
++            VULKAN_INTERNAL_SavePipelineCache(renderer);
++        }
++    }
++
+     SDL_stack_free(vertexInputBindingDescriptions);
+     SDL_stack_free(vertexInputAttributeDescriptions);
+     SDL_stack_free(colorBlendAttachmentStates);
+@@ -10735,6 +10806,10 @@
+ 
+     SDL_UnlockMutex(renderer->submitLock);
+ 
++    if (SDL_GetAtomicInt(&renderer->pipelineCacheDirty)) {
++        VULKAN_INTERNAL_SavePipelineCache(renderer);
++    }
++
+     return true;
+ }
+ 
+@@ -10768,6 +10843,10 @@
+ 
+     SDL_UnlockMutex(renderer->submitLock);
+ 
++    if (SDL_GetAtomicInt(&renderer->pipelineCacheDirty)) {
++        VULKAN_INTERNAL_SavePipelineCache(renderer);
++    }
++
+     return true;
+ }
+ 
+@@ -13087,6 +13166,33 @@
+     renderer->allocationsToDefrag = SDL_malloc(
+         renderer->allocationsToDefragCapacity * sizeof(VulkanMemoryAllocation *));
+ 
++    // Persistent Vulkan pipeline cache (eliminates Adreno QCOM ISA recompile stalls)
++    renderer->pipelineCache = VK_NULL_HANDLE;
++    renderer->pipelineCacheLock = SDL_CreateMutex();
++    SDL_SetAtomicInt(&renderer->pipelineCacheDirty, 0);
++    SDL_SetAtomicInt(&renderer->pipelineCacheCreates, 0);
++    if (renderer->vkCreatePipelineCache) {
++        char cachePath[1024];
++        void *initialData = NULL;
++        size_t initialSize = 0;
++        if (VULKAN_INTERNAL_GetPipelineCachePath(cachePath, sizeof(cachePath))) {
++            initialData = SDL_LoadFile(cachePath, &initialSize);
++        }
++        VkPipelineCacheCreateInfo cacheInfo;
++        SDL_zero(cacheInfo);
++        cacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
++        cacheInfo.initialDataSize = initialData ? initialSize : 0;
++        cacheInfo.pInitialData = initialData;
++        if (renderer->vkCreatePipelineCache(renderer->logicalDevice, &cacheInfo, NULL, &renderer->pipelineCache) != VK_SUCCESS) {
++            cacheInfo.initialDataSize = 0;
++            cacheInfo.pInitialData = NULL;
++            renderer->vkCreatePipelineCache(renderer->logicalDevice, &cacheInfo, NULL, &renderer->pipelineCache);
++        }
++        if (initialData) {
++            SDL_free(initialData);
++        }
++    }
++
+     return result;
+ }
+ 

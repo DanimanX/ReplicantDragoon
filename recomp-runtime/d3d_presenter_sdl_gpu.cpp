@@ -39,6 +39,7 @@
 #include <system_error>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -65,9 +66,10 @@ constexpr uint32_t kExtraFragmentFloats = 164u;
 constexpr uint32_t kNoProgramConstants = UINT32_MAX;
 
 constexpr uint32_t kBootDrawFvfs[] = {
-    0x042u, 0x044u, 0x102u, 0x104u, 0x112u, 0x116u, 0x118u, 0x11Au,
-    0x142u, 0x144u, 0x1C4u, 0x1D2u, 0x212u, 0x216u, 0x21Au, 0x242u,
-    0x244u, 0x2C2u, 0x342u, 0x404u, 0x442u, 0x4C2u
+    0x002u, 0x042u, 0x044u, 0x102u, 0x104u, 0x112u, 0x116u, 0x118u, 0x11Au,
+    0x142u, 0x144u, 0x152u, 0x1C2u, 0x1C4u, 0x1D2u, 0x212u, 0x216u, 0x21Au,
+    0x242u, 0x244u, 0x252u, 0x2C2u, 0x302u, 0x312u, 0x342u, 0x404u, 0x442u,
+    0x4C2u
 };
 
 constexpr char kMslShaderPrologue[] = R"(#include <metal_stdlib>
@@ -221,6 +223,7 @@ struct TextureEntry {
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t mip_levels = 0;
+    uint32_t raw_mip_levels = 0;
     uint8_t palette[kPaletteBytes]{};
     uint64_t fingerprint = 0;
     uint64_t last_verified_present = UINT64_MAX;
@@ -903,6 +906,7 @@ struct AsyncRenderJob {
     uint32_t upload_h = 0u;
     uint32_t upload_levels = 1u;
     uint32_t upload_block_bytes = 0u;
+    uint8_t upload_bpp = 4u;
     bool upload_decompress_dxt = false;
     bool gamma_enabled = false;
     std::vector<float> gamma_ramp;
@@ -966,8 +970,9 @@ struct RecompD3dPresenter {
     std::mutex shader_mutex;
     std::mutex pipeline_mutex;
     std::unordered_map<uint64_t, ShaderPair> shader_cache;
+    std::unordered_map<uint64_t, SDL_GPUShader *> vs_cache;
+    std::unordered_map<uint64_t, SDL_GPUShader *> fs_cache;
     std::unordered_map<PipelineKey, SDL_GPUGraphicsPipeline *, PipelineKeyHash> pipelines;
-    std::thread precompile_thread;
     std::atomic<bool> precompile_stop{false};
 
     // Texture cache
@@ -988,6 +993,8 @@ struct RecompD3dPresenter {
     // Render / depth targets
     std::vector<RenderTargetEntry> render_targets;
     std::vector<DepthTargetEntry> depth_targets;
+    uint32_t rt_addrs[32]{};
+    uint32_t rt_addr_count = 0u;
     uint64_t target_bytes = 0u;
 
     bool close_requested = false;
@@ -1203,9 +1210,9 @@ void reportPerformance(RecompD3dPresenter *presenter)
         presenter->second_swap_ms / frames, presenter->second_submit_ms / frames,
         presenter->second_drain_ms / frames, presenter->second_wait_ms / frames);
 #else
-    std::fprintf(stderr, "recomp performance: present=%u fps=%.2f frame_ms=%.3f max_ms=%.1f draws=%u\n",
+    std::fprintf(stderr, "recomp performance: present=%u fps=%.2f frame_ms=%.3f max_ms=%.1f draws=%u pipes=%u\n",
         presenter->present_count, frames * 1000.0 / elapsed_ms, elapsed_ms / frames,
-        presenter->second_max_ms, presenter->draw_count / frames);
+        presenter->second_max_ms, presenter->draw_count / frames, presenter->second_pipes);
 #endif
     presenter->second_presents = 1u;
     presenter->second_start = now;
@@ -1408,8 +1415,18 @@ void releaseRetiredTextures(RecompD3dPresenter *presenter)
     presenter->retired_textures.clear();
 }
 
+inline bool hasRenderTargetAddress(const RecompD3dPresenter *presenter, uint32_t data)
+{
+    const uint32_t n = presenter->rt_addr_count;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (presenter->rt_addrs[i] == data) return true;
+    }
+    return n >= 32u;
+}
+
 RenderTargetEntry *findRenderTarget(RecompD3dPresenter *presenter, const RecompD3dTextureDesc &desc)
 {
+    if (!hasRenderTargetAddress(presenter, desc.data)) return nullptr;
     for (auto &entry : presenter->render_targets) {
         if (entry.desc.data == desc.data && entry.desc.width == desc.width && entry.desc.height == desc.height) {
             return &entry;
@@ -1445,6 +1462,13 @@ RecompD3dPresenterError findOrCreateRenderTarget(
         return RECOMP_D3D_PRESENTER_HOST_FAILURE;
     }
     presenter->render_targets.push_back({desc, texture, desc.width, desc.height});
+    if (presenter->rt_addr_count < 32u) {
+        bool seen = false;
+        for (uint32_t i = 0u; i < presenter->rt_addr_count; ++i) {
+            if (presenter->rt_addrs[i] == desc.data) { seen = true; break; }
+        }
+        if (!seen) presenter->rt_addrs[presenter->rt_addr_count++] = desc.data;
+    }
     presenter->target_bytes += bytes;
     // Invalidate L1 texture slot so a newly created RT never aliases a stale CPU texture.
     auto &l1 = presenter->tex_l1[(desc.data >> 6u) & 127u];
@@ -1683,6 +1707,24 @@ SDL_GPUTexture *prepareTextureView(RecompD3dPresenter *presenter, const TextureV
                             desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT5;
     const bool swizzled_uncomp = !desc.linear && isSwizzledTextureFormat(desc.format_byte);
 
+    // Ultra-fast L1 direct-mapped cache for already-verified static textures this frame:
+    // skips findRenderTarget(), mip-span recalculation, and unordered_multimap lookup
+    // on >99% of 3D draw calls while remaining 100% safe for depth targets and RTs.
+    if (!desc.depth && !linear_tex && !palettized && view.texture_bytes != nullptr &&
+        !hasRenderTargetAddress(presenter, desc.data)) {
+        const auto &l1 = presenter->tex_l1[(desc.data >> 6u) & 127u];
+        if (l1.data == desc.data && l1.slot < kTextureSlots) {
+            TextureEntry &entry = presenter->textures[l1.slot];
+            if (entry.used && entry.data == desc.data &&
+                entry.format_byte == desc.format_byte &&
+                entry.width == desc.width && entry.height == desc.height &&
+                entry.raw_mip_levels == desc.mip_levels &&
+                entry.last_verified_present == presenter->present_count) {
+                return entry.texture;
+            }
+        }
+    }
+
     if (desc.depth) {
         for (const auto &entry : presenter->depth_targets) {
             if (!entry.host_main && entry.sampleable && entry.texture &&
@@ -1710,22 +1752,6 @@ SDL_GPUTexture *prepareTextureView(RecompD3dPresenter *presenter, const TextureV
             uint32_t max_l = 1u, m = (std::max)(desc.width, desc.height);
             while (m > 1u) { m >>= 1u; ++max_l; }
             levels = (std::min)(desc.mip_levels, max_l);
-        }
-    }
-
-    // Fast-path L1 direct-mapped cache for already-verified static textures this frame:
-    // skips unordered_multimap lookup on >95% of 3D draw calls (checked after RT/depth!).
-    if (!linear_tex && !palettized && view.texture_bytes != nullptr) {
-        const auto &l1 = presenter->tex_l1[(desc.data >> 6u) & 127u];
-        if (l1.data == desc.data && l1.slot < kTextureSlots) {
-            TextureEntry &entry = presenter->textures[l1.slot];
-            if (entry.used && entry.data == desc.data &&
-                entry.format_byte == desc.format_byte &&
-                entry.width == desc.width && entry.height == desc.height &&
-                entry.mip_levels == levels &&
-                entry.last_verified_present == presenter->present_count) {
-                return entry.texture;
-            }
         }
     }
 
@@ -1994,6 +2020,7 @@ SDL_GPUTexture *prepareTextureView(RecompD3dPresenter *presenter, const TextureV
         job.upload_levels = levels;
         job.upload_block_bytes = (compressed && !decompress_dxt)
             ? ((desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1) ? 8u : 16u) : 0u;
+        job.upload_bpp = (format == SDL_GPU_TEXTUREFORMAT_A8_UNORM) ? 1u : 4u;
         job.upload_decompress_dxt = decompress_dxt || (levels > 1u && !compressed);
         if (!unswizzled.empty() && upload_bytes == unswizzled.data()) {
             job.upload_data = std::move(unswizzled);
@@ -2071,6 +2098,7 @@ SDL_GPUTexture *prepareTextureView(RecompD3dPresenter *presenter, const TextureV
     entry.width = desc.width;
     entry.height = desc.height;
     entry.mip_levels = levels;
+    entry.raw_mip_levels = desc.mip_levels;
     entry.fingerprint = (fingerprinted || linear_tex) ? get_fingerprint() : 0u;
     entry.last_verified_present = presenter->present_count;
     entry.texture = gpu_tex;
@@ -2671,32 +2699,40 @@ std::string buildMslShader(const RecompD3dVertexLayout &layout, const ShaderDesc
             if (layout.pretransformed && !desc.is_point_list) {
                 s += "    _uv0 = clamp(_uv0, u.texcoord_clamp.xy, u.texcoord_clamp.zw);\n";
             }
-            s += "    float2 _uv1 = in.tc1.xy / (abs(in.tc1.w) > 1e-6 ? in.tc1.w : 1.0);\n";
-            s += "    float2 _uv2 = in.tc2.xy / (abs(in.tc2.w) > 1e-6 ? in.tc2.w : 1.0);\n";
-            s += "    float2 _uv3 = " + std::string(desc.is_point_list ? "pt_coord" : "(in.tc3.xy / (abs(in.tc3.w) > 1e-6 ? in.tc3.w : 1.0))") + ";\n";
-            s += "    float _tb[4] = { ef.tex_bound.x, ef.tex_bound.y, ef.tex_bound.z, ef.tex_bound.w };\n";
-            s += "    float4 _t[4];\n";
-            s += "    _t[0] = ef.tex_bound.x > 0.5 ? guest_texture.sample(guest_sampler, _uv0 * ef.tex_scale_01.xy) : float4(1.0);\n";
-            s += "    _t[1] = ef.tex_bound.y > 0.5 ? alpha_mask.sample(mask_sampler, _uv1 * ef.tex_scale_01.zw) : float4(1.0);\n";
-            s += "    _t[2] = ef.tex_bound.z > 0.5 ? stage2_tex.sample(stage2_sampler, _uv2 * ef.tex_scale_23.xy) : float4(1.0);\n";
-            s += "    _t[3] = ef.tex_bound.w > 0.5 ? stage3_tex.sample(stage3_sampler, _uv3 * ef.tex_scale_23.zw) : float4(1.0);\n";
+            s += "    float4 _t0 = ef.tex_bound.x > 0.5 ? guest_texture.sample(guest_sampler, _uv0 * ef.tex_scale_01.xy) : float4(1.0);\n";
             s += "    float4 _diff = (ef.ff_color[0].w > 0.5) ? in.color : float4(1.0);\n";
             s += "    float4 _cur = _diff;\n";
-            s += "    float4 _tmp = float4(0.0);\n";
-            s += "    for (int _st = 0; _st < 4; ++_st) {\n";
-            s += "        int _cop = int(ef.ff_color[_st].x);\n";
-            s += "        if (_cop <= 1) break;\n";
-            s += "        if (ef.ff_alpha[_st].w > 0.5 && _tb[_st] > 0.5 && _t[_st].a < (0.5 / 255.0)) discard_fragment();\n";
-            s += "        float4 _ca0 = ff_select_arg(int(ef.ff_extra[_st].x), _cur, _diff, _t[_st], u.texture_factor, in.lit_specular, _tmp);\n";
-            s += "        float4 _ca1 = ff_select_arg(int(ef.ff_color[_st].y), _cur, _diff, _t[_st], u.texture_factor, in.lit_specular, _tmp);\n";
-            s += "        float4 _ca2 = ff_select_arg(int(ef.ff_color[_st].z), _cur, _diff, _t[_st], u.texture_factor, in.lit_specular, _tmp);\n";
-            s += "        int _aop = int(ef.ff_alpha[_st].x);\n";
-            s += "        float4 _aa0 = ff_select_arg(int(ef.ff_extra[_st].y), _cur, _diff, _t[_st], u.texture_factor, in.lit_specular, _tmp);\n";
-            s += "        float4 _aa1 = ff_select_arg(int(ef.ff_alpha[_st].y), _cur, _diff, _t[_st], u.texture_factor, in.lit_specular, _tmp);\n";
-            s += "        float4 _aa2 = ff_select_arg(int(ef.ff_alpha[_st].z), _cur, _diff, _t[_st], u.texture_factor, in.lit_specular, _tmp);\n";
-            s += "        float3 _nrgb = ff_eval_rgb(_cop, _ca0, _ca1, _ca2, _cur, _diff, _t[_st], u.texture_factor);\n";
-            s += "        float _na = ff_eval_alpha(_aop, _aa0, _aa1, _aa2, _cur, _diff, _t[_st], u.texture_factor);\n";
-            s += "        if (int(ef.ff_extra[_st].z) == 5) _tmp = float4(_nrgb, _na); else _cur = float4(_nrgb, _na);\n";
+            s += "    int _cop0 = int(ef.ff_color[0].x);\n";
+            s += "    int _cop1 = int(ef.ff_color[1].x);\n";
+            s += "    if (_cop0 == 4 && _cop1 <= 1 && ef.ff_alpha[0].w < 0.5 && int(ef.ff_extra[0].z) != 5 &&\n";
+            s += "        int(ef.ff_color[0].y) == 2 && int(ef.ff_color[0].z) <= 1 && int(ef.ff_alpha[0].x) == 4 && int(ef.ff_alpha[0].y) == 2 && int(ef.ff_alpha[0].z) <= 1) {\n";
+            s += "        _cur = _t0 * _diff;\n";
+            s += "    } else if (_cop0 == 2 && _cop1 <= 1 && ef.ff_alpha[0].w < 0.5 && int(ef.ff_extra[0].z) != 5 &&\n";
+            s += "        int(ef.ff_color[0].y) == 2 && int(ef.ff_alpha[0].x) == 2 && int(ef.ff_alpha[0].y) == 2) {\n";
+            s += "        _cur = _t0;\n";
+            s += "    } else if (_cop0 > 1) {\n";
+            s += "        float _tb[4] = { ef.tex_bound.x, ef.tex_bound.y, ef.tex_bound.z, ef.tex_bound.w };\n";
+            s += "        float4 _tmp = float4(0.0);\n";
+            s += "        for (int _st = 0; _st < 4; ++_st) {\n";
+            s += "            int _cop = int(ef.ff_color[_st].x);\n";
+            s += "            if (_cop <= 1) break;\n";
+            s += "            float4 _ts;\n";
+            s += "            if (_st == 0) _ts = _t0;\n";
+            s += "            else if (_st == 1) { float2 _uv1 = in.tc1.xy / (abs(in.tc1.w) > 1e-6 ? in.tc1.w : 1.0); _ts = ef.tex_bound.y > 0.5 ? alpha_mask.sample(mask_sampler, _uv1 * ef.tex_scale_01.zw) : float4(1.0); }\n";
+            s += "            else if (_st == 2) { float2 _uv2 = in.tc2.xy / (abs(in.tc2.w) > 1e-6 ? in.tc2.w : 1.0); _ts = ef.tex_bound.z > 0.5 ? stage2_tex.sample(stage2_sampler, _uv2 * ef.tex_scale_23.xy) : float4(1.0); }\n";
+            s += "            else { float2 _uv3 = " + std::string(desc.is_point_list ? "pt_coord" : "(in.tc3.xy / (abs(in.tc3.w) > 1e-6 ? in.tc3.w : 1.0))") + "; _ts = ef.tex_bound.w > 0.5 ? stage3_tex.sample(stage3_sampler, _uv3 * ef.tex_scale_23.zw) : float4(1.0); }\n";
+            s += "            if (ef.ff_alpha[_st].w > 0.5 && _tb[_st] > 0.5 && _ts.a < (0.5 / 255.0)) discard_fragment();\n";
+            s += "            float4 _ca0 = ff_select_arg(int(ef.ff_extra[_st].x), _cur, _diff, _ts, u.texture_factor, in.lit_specular, _tmp);\n";
+            s += "            float4 _ca1 = ff_select_arg(int(ef.ff_color[_st].y), _cur, _diff, _ts, u.texture_factor, in.lit_specular, _tmp);\n";
+            s += "            float4 _ca2 = ff_select_arg(int(ef.ff_color[_st].z), _cur, _diff, _ts, u.texture_factor, in.lit_specular, _tmp);\n";
+            s += "            int _aop = int(ef.ff_alpha[_st].x);\n";
+            s += "            float4 _aa0 = ff_select_arg(int(ef.ff_extra[_st].y), _cur, _diff, _ts, u.texture_factor, in.lit_specular, _tmp);\n";
+            s += "            float4 _aa1 = ff_select_arg(int(ef.ff_alpha[_st].y), _cur, _diff, _ts, u.texture_factor, in.lit_specular, _tmp);\n";
+            s += "            float4 _aa2 = ff_select_arg(int(ef.ff_alpha[_st].z), _cur, _diff, _ts, u.texture_factor, in.lit_specular, _tmp);\n";
+            s += "            float3 _nrgb = ff_eval_rgb(_cop, _ca0, _ca1, _ca2, _cur, _diff, _ts, u.texture_factor);\n";
+            s += "            float _na = ff_eval_alpha(_aop, _aa0, _aa1, _aa2, _cur, _diff, _ts, u.texture_factor);\n";
+            s += "            if (int(ef.ff_extra[_st].z) == 5) _tmp = float4(_nrgb, _na); else _cur = float4(_nrgb, _na);\n";
+            s += "        }\n";
             s += "    }\n";
             s += "    shaded = _cur;\n";
             s += has_specular ? "    shaded.rgb += in.lit_specular;\n"
@@ -3430,17 +3466,19 @@ std::string buildGlslFragmentShader(const RecompD3dVertexLayout &layout, const S
         s += "layout(set = 2, binding = 1) uniform sampler2D alpha_mask;\n";
     }
     s += "layout(location = 0) in vec4 v_color;\n";
-    s += "layout(location = 1) in vec2 v_texcoord;\n";
-    s += "layout(location = 2) in vec2 v_reflection_coord;\n";
-    if (four_coords) {
-        s += "layout(location = 3) in vec2 v_texcoord1;\n";
-        s += "layout(location = 4) in vec2 v_texcoord2;\n";
-        s += "layout(location = 5) in vec2 v_texcoord3;\n";
-    } else if (two_coords) {
-        s += "layout(location = 3) in vec2 v_texcoord1;\n";
-    }
-    if (program_count) {
-        s += "layout(location = 6) in vec2 v_program_q;\n";
+    if (!use_extra_stages) {
+        s += "layout(location = 1) in vec2 v_texcoord;\n";
+        s += "layout(location = 2) in vec2 v_reflection_coord;\n";
+        if (four_coords) {
+            s += "layout(location = 3) in vec2 v_texcoord1;\n";
+            s += "layout(location = 4) in vec2 v_texcoord2;\n";
+            s += "layout(location = 5) in vec2 v_texcoord3;\n";
+        } else if (two_coords) {
+            s += "layout(location = 3) in vec2 v_texcoord1;\n";
+        }
+        if (program_count) {
+            s += "layout(location = 6) in vec2 v_program_q;\n";
+        }
     }
     s += "layout(location = 7) in vec3 v_lit_specular;\n";
     s += "layout(location = 8) in float v_fog;\n";
@@ -3471,32 +3509,40 @@ std::string buildGlslFragmentShader(const RecompD3dVertexLayout &layout, const S
             if (layout.pretransformed && !desc.is_point_list) {
                 s += "    _uv0 = clamp(_uv0, u.texcoord_clamp.xy, u.texcoord_clamp.zw);\n";
             }
-            s += "    vec2 _uv1 = v_tc1.xy / (abs(v_tc1.w) > 1e-6 ? v_tc1.w : 1.0);\n";
-            s += "    vec2 _uv2 = v_tc2.xy / (abs(v_tc2.w) > 1e-6 ? v_tc2.w : 1.0);\n";
-            s += "    vec2 _uv3 = " + std::string(desc.is_point_list ? "gl_PointCoord" : "(v_tc3.xy / (abs(v_tc3.w) > 1e-6 ? v_tc3.w : 1.0))") + ";\n";
-            s += "    float _tb[4] = float[4](ef.tex_bound.x, ef.tex_bound.y, ef.tex_bound.z, ef.tex_bound.w);\n";
-            s += "    vec4 _t[4];\n";
-            s += "    _t[0] = ef.tex_bound.x > 0.5 ? texture(guest_texture, _uv0 * ef.tex_scale_01.xy) : vec4(1.0);\n";
-            s += "    _t[1] = ef.tex_bound.y > 0.5 ? texture(stage1_tex, _uv1 * ef.tex_scale_01.zw) : vec4(1.0);\n";
-            s += "    _t[2] = ef.tex_bound.z > 0.5 ? texture(stage2_tex, _uv2 * ef.tex_scale_23.xy) : vec4(1.0);\n";
-            s += "    _t[3] = ef.tex_bound.w > 0.5 ? texture(stage3_tex, _uv3 * ef.tex_scale_23.zw) : vec4(1.0);\n";
+            s += "    vec4 _t0 = ef.tex_bound.x > 0.5 ? texture(guest_texture, _uv0 * ef.tex_scale_01.xy) : vec4(1.0);\n";
             s += "    vec4 _diff = (ef.ff_color[0].w > 0.5) ? v_color : vec4(1.0);\n";
             s += "    vec4 _cur = _diff;\n";
-            s += "    vec4 _tmp = vec4(0.0);\n";
-            s += "    for (int _st = 0; _st < 4; ++_st) {\n";
-            s += "        int _cop = int(ef.ff_color[_st].x);\n";
-            s += "        if (_cop <= 1) break;\n";
-            s += "        if (ef.ff_alpha[_st].w > 0.5 && _tb[_st] > 0.5 && _t[_st].a < (0.5 / 255.0)) discard;\n";
-            s += "        vec4 _ca0 = ff_select_arg(int(ef.ff_extra[_st].x), _cur, _diff, _t[_st], u.texture_factor, v_lit_specular, _tmp);\n";
-            s += "        vec4 _ca1 = ff_select_arg(int(ef.ff_color[_st].y), _cur, _diff, _t[_st], u.texture_factor, v_lit_specular, _tmp);\n";
-            s += "        vec4 _ca2 = ff_select_arg(int(ef.ff_color[_st].z), _cur, _diff, _t[_st], u.texture_factor, v_lit_specular, _tmp);\n";
-            s += "        int _aop = int(ef.ff_alpha[_st].x);\n";
-            s += "        vec4 _aa0 = ff_select_arg(int(ef.ff_extra[_st].y), _cur, _diff, _t[_st], u.texture_factor, v_lit_specular, _tmp);\n";
-            s += "        vec4 _aa1 = ff_select_arg(int(ef.ff_alpha[_st].y), _cur, _diff, _t[_st], u.texture_factor, v_lit_specular, _tmp);\n";
-            s += "        vec4 _aa2 = ff_select_arg(int(ef.ff_alpha[_st].z), _cur, _diff, _t[_st], u.texture_factor, v_lit_specular, _tmp);\n";
-            s += "        vec3 _nrgb = ff_eval_rgb(_cop, _ca0, _ca1, _ca2, _cur, _diff, _t[_st], u.texture_factor);\n";
-            s += "        float _na = ff_eval_alpha(_aop, _aa0, _aa1, _aa2, _cur, _diff, _t[_st], u.texture_factor);\n";
-            s += "        if (int(ef.ff_extra[_st].z) == 5) _tmp = vec4(_nrgb, _na); else _cur = vec4(_nrgb, _na);\n";
+            s += "    int _cop0 = int(ef.ff_color[0].x);\n";
+            s += "    int _cop1 = int(ef.ff_color[1].x);\n";
+            s += "    if (_cop0 == 4 && _cop1 <= 1 && ef.ff_alpha[0].w < 0.5 && int(ef.ff_extra[0].z) != 5 &&\n";
+            s += "        int(ef.ff_color[0].y) == 2 && int(ef.ff_color[0].z) <= 1 && int(ef.ff_alpha[0].x) == 4 && int(ef.ff_alpha[0].y) == 2 && int(ef.ff_alpha[0].z) <= 1) {\n";
+            s += "        _cur = _t0 * _diff;\n";
+            s += "    } else if (_cop0 == 2 && _cop1 <= 1 && ef.ff_alpha[0].w < 0.5 && int(ef.ff_extra[0].z) != 5 &&\n";
+            s += "        int(ef.ff_color[0].y) == 2 && int(ef.ff_alpha[0].x) == 2 && int(ef.ff_alpha[0].y) == 2) {\n";
+            s += "        _cur = _t0;\n";
+            s += "    } else if (_cop0 > 1) {\n";
+            s += "        float _tb[4] = float[4](ef.tex_bound.x, ef.tex_bound.y, ef.tex_bound.z, ef.tex_bound.w);\n";
+            s += "        vec4 _tmp = vec4(0.0);\n";
+            s += "        for (int _st = 0; _st < 4; ++_st) {\n";
+            s += "            int _cop = int(ef.ff_color[_st].x);\n";
+            s += "            if (_cop <= 1) break;\n";
+            s += "            vec4 _ts;\n";
+            s += "            if (_st == 0) _ts = _t0;\n";
+            s += "            else if (_st == 1) { vec2 _uv1 = v_tc1.xy / (abs(v_tc1.w) > 1e-6 ? v_tc1.w : 1.0); _ts = ef.tex_bound.y > 0.5 ? texture(stage1_tex, _uv1 * ef.tex_scale_01.zw) : vec4(1.0); }\n";
+            s += "            else if (_st == 2) { vec2 _uv2 = v_tc2.xy / (abs(v_tc2.w) > 1e-6 ? v_tc2.w : 1.0); _ts = ef.tex_bound.z > 0.5 ? texture(stage2_tex, _uv2 * ef.tex_scale_23.xy) : vec4(1.0); }\n";
+            s += "            else { vec2 _uv3 = " + std::string(desc.is_point_list ? "gl_PointCoord" : "(v_tc3.xy / (abs(v_tc3.w) > 1e-6 ? v_tc3.w : 1.0))") + "; _ts = ef.tex_bound.w > 0.5 ? texture(stage3_tex, _uv3 * ef.tex_scale_23.zw) : vec4(1.0); }\n";
+            s += "            if (ef.ff_alpha[_st].w > 0.5 && _tb[_st] > 0.5 && _ts.a < (0.5 / 255.0)) discard;\n";
+            s += "            vec4 _ca0 = ff_select_arg(int(ef.ff_extra[_st].x), _cur, _diff, _ts, u.texture_factor, v_lit_specular, _tmp);\n";
+            s += "            vec4 _ca1 = ff_select_arg(int(ef.ff_color[_st].y), _cur, _diff, _ts, u.texture_factor, v_lit_specular, _tmp);\n";
+            s += "            vec4 _ca2 = ff_select_arg(int(ef.ff_color[_st].z), _cur, _diff, _ts, u.texture_factor, v_lit_specular, _tmp);\n";
+            s += "            int _aop = int(ef.ff_alpha[_st].x);\n";
+            s += "            vec4 _aa0 = ff_select_arg(int(ef.ff_extra[_st].y), _cur, _diff, _ts, u.texture_factor, v_lit_specular, _tmp);\n";
+            s += "            vec4 _aa1 = ff_select_arg(int(ef.ff_alpha[_st].y), _cur, _diff, _ts, u.texture_factor, v_lit_specular, _tmp);\n";
+            s += "            vec4 _aa2 = ff_select_arg(int(ef.ff_alpha[_st].z), _cur, _diff, _ts, u.texture_factor, v_lit_specular, _tmp);\n";
+            s += "            vec3 _nrgb = ff_eval_rgb(_cop, _ca0, _ca1, _ca2, _cur, _diff, _ts, u.texture_factor);\n";
+            s += "            float _na = ff_eval_alpha(_aop, _aa0, _aa1, _aa2, _cur, _diff, _ts, u.texture_factor);\n";
+            s += "            if (int(ef.ff_extra[_st].z) == 5) _tmp = vec4(_nrgb, _na); else _cur = vec4(_nrgb, _na);\n";
+            s += "        }\n";
             s += "    }\n";
             const bool has_specular = !desc.has_program_attrs && layout.specular_offset != RECOMP_D3D_FVF_ABSENT;
             s += "    shaded = _cur;\n";
@@ -3672,7 +3718,9 @@ std::string buildGlslFragmentShader(const RecompD3dVertexLayout &layout, const S
 // and most distributions ship libshaderc_shared; the Windows build copies
 // shaderc.dll beside the runner.
 typedef void *(*ShadercCompilerInitFn)();
+typedef void (*ShadercCompilerReleaseFn)(void *);
 typedef void *(*ShadercCompileOptionsInitFn)();
+typedef void (*ShadercCompileOptionsReleaseFn)(void *);
 typedef void (*ShadercCompileOptionsSetOptLevelFn)(void *, int);
 typedef void *(*ShadercCompileIntoSpvFn)(void *, const char *, size_t, int, const char *, const char *, void *);
 typedef int (*ShadercResultStatusFn)(void *);
@@ -3682,7 +3730,9 @@ typedef size_t (*ShadercResultLengthFn)(void *);
 typedef void (*ShadercResultReleaseFn)(void *);
 
 static ShadercCompilerInitFn s_shaderc_init = nullptr;
+static ShadercCompilerReleaseFn s_shaderc_release = nullptr;
 static ShadercCompileOptionsInitFn s_shaderc_opt_init = nullptr;
+static ShadercCompileOptionsReleaseFn s_shaderc_opt_release = nullptr;
 static ShadercCompileOptionsSetOptLevelFn s_shaderc_opt_set_level = nullptr;
 static ShadercCompileIntoSpvFn s_shaderc_compile = nullptr;
 static ShadercResultStatusFn s_shaderc_status = nullptr;
@@ -3694,7 +3744,9 @@ static ShadercResultReleaseFn s_shaderc_res_release = nullptr;
 #ifdef RECOMP_SHADERC_STATIC
 extern "C" {
 void *shaderc_compiler_initialize(void);
+void shaderc_compiler_release(void *);
 void *shaderc_compile_options_initialize(void);
+void shaderc_compile_options_release(void *);
 void shaderc_compile_options_set_optimization_level(void *, int);
 void *shaderc_compile_into_spv(void *, const char *, size_t, int, const char *, const char *, void *);
 int shaderc_result_get_compilation_status(void *);
@@ -3708,7 +3760,9 @@ void shaderc_result_release(void *);
 static bool loadShadercSymbols() {
 #ifdef RECOMP_SHADERC_STATIC
     s_shaderc_init = shaderc_compiler_initialize;
+    s_shaderc_release = shaderc_compiler_release;
     s_shaderc_opt_init = shaderc_compile_options_initialize;
+    s_shaderc_opt_release = shaderc_compile_options_release;
     s_shaderc_opt_set_level = shaderc_compile_options_set_optimization_level;
     s_shaderc_compile = shaderc_compile_into_spv;
     s_shaderc_status = shaderc_result_get_compilation_status;
@@ -3736,7 +3790,9 @@ static bool loadShadercSymbols() {
 #endif
     if (!h) return false;
     s_shaderc_init = (ShadercCompilerInitFn)SDL_LoadFunction(h, "shaderc_compiler_initialize");
+    s_shaderc_release = (ShadercCompilerReleaseFn)SDL_LoadFunction(h, "shaderc_compiler_release");
     s_shaderc_opt_init = (ShadercCompileOptionsInitFn)SDL_LoadFunction(h, "shaderc_compile_options_initialize");
+    s_shaderc_opt_release = (ShadercCompileOptionsReleaseFn)SDL_LoadFunction(h, "shaderc_compile_options_release");
     s_shaderc_opt_set_level = (ShadercCompileOptionsSetOptLevelFn)SDL_LoadFunction(h, "shaderc_compile_options_set_optimization_level");
     s_shaderc_compile = (ShadercCompileIntoSpvFn)SDL_LoadFunction(h, "shaderc_compile_into_spv");
     s_shaderc_status = (ShadercResultStatusFn)SDL_LoadFunction(h, "shaderc_result_get_compilation_status");
@@ -3753,17 +3809,43 @@ static bool loadShadercSymbols() {
 #endif
 }
 
-// The boot-shader thread and the render thread both compile; load shaderc once.
+// Worker threads and the render thread all compile in parallel; load shaderc once.
 static bool loadShaderc() {
     static const bool loaded = loadShadercSymbols();
     return loaded;
 }
 
-static void *s_persistent_compiler = nullptr;
-static void *s_persistent_options = nullptr;
-static std::mutex s_compiler_mutex;
+// Thread-local shaderc compiler & options for lock-free multi-core compilation.
+struct ThreadShaderc {
+    void *compiler = nullptr;
+    void *options = nullptr;
 
-static std::vector<uint32_t> compileGlslToSpirv(const std::string &source, SDL_GPUShaderStage stage) {
+    void ensure() {
+        if (compiler) return;
+        compiler = s_shaderc_init();
+        if (s_shaderc_opt_init) {
+            options = s_shaderc_opt_init();
+            if (options && s_shaderc_opt_set_level) {
+#ifdef __ANDROID__
+                // shaderc_optimization_level_zero = 0 (fast compile; Adreno backend optimizes)
+                s_shaderc_opt_set_level(options, 0);
+#else
+                // shaderc_optimization_level_performance = 2
+                s_shaderc_opt_set_level(options, 2);
+#endif
+            }
+        }
+    }
+
+    ~ThreadShaderc() {
+        if (options && s_shaderc_opt_release) s_shaderc_opt_release(options);
+        if (compiler && s_shaderc_release) s_shaderc_release(compiler);
+    }
+};
+
+static std::vector<uint32_t> compileGlslToSpirv(const std::string &source, SDL_GPUShaderStage stage,
+                                                bool *out_cached = nullptr) {
+    if (out_cached) *out_cached = false;
     std::vector<uint32_t> spv;
     const uint32_t stage_id = (stage == SDL_GPU_SHADERSTAGE_VERTEX) ? 0u : 1u;
 #ifdef __ANDROID__
@@ -3776,6 +3858,7 @@ static std::vector<uint32_t> compileGlslToSpirv(const std::string &source, SDL_G
     const std::string cache_source = source + "\n// opt=perf\n";
 #endif
     if (projecttenshin::vulkan::spirv_cache_load(cache_source, stage_id, spv)) {
+        if (out_cached) *out_cached = true;
         return spv;
     }
     if (!loadShaderc()) {
@@ -3784,30 +3867,15 @@ static std::vector<uint32_t> compileGlslToSpirv(const std::string &source, SDL_G
 #else
         std::fprintf(stderr, "[presenter] Vulkan shaders need shaderc (libshaderc_shared.so.1, "
                              "or libshaderc.so.1 from the libshaderc1 package; pacman -S shaderc "
-                             "on Arch, or bundle it in libs.x86_64/)");
-        std::fprintf(stderr, "\n");
+                             "on Arch, or bundle it in libs.x86_64/)\n");
 #endif
         return spv;
     }
-    std::lock_guard<std::mutex> lock(s_compiler_mutex);
-    if (!s_persistent_compiler) {
-        s_persistent_compiler = s_shaderc_init();
-        if (s_shaderc_opt_init) {
-            s_persistent_options = s_shaderc_opt_init();
-            if (s_persistent_options && s_shaderc_opt_set_level) {
-#ifdef __ANDROID__
-                // shaderc_optimization_level_zero = 0 (fast runtime compile; driver optimizes)
-                s_shaderc_opt_set_level(s_persistent_options, 0);
-#else
-                // shaderc_optimization_level_performance = 2
-                s_shaderc_opt_set_level(s_persistent_options, 2);
-#endif
-            }
-        }
-    }
-    if (!s_persistent_compiler) return spv;
+    thread_local ThreadShaderc tls;
+    tls.ensure();
+    if (!tls.compiler) return spv;
     const int kind = static_cast<int>(stage_id); // shaderc_vertex_shader, shaderc_fragment_shader
-    void *result = s_shaderc_compile(s_persistent_compiler, source.c_str(), source.size(), kind, "main.glsl", "main", s_persistent_options);
+    void *result = s_shaderc_compile(tls.compiler, source.c_str(), source.size(), kind, "main.glsl", "main", tls.options);
     if (!result) return spv;
     if (s_shaderc_status(result) == 0) {
         const size_t len = s_shaderc_length(result);
@@ -3824,7 +3892,6 @@ static std::vector<uint32_t> compileGlslToSpirv(const std::string &source, SDL_G
 }
 
 // Failures are cached too, so a shader that cannot build is not retried on every draw.
-// The boot-shader thread may finish the same key first; keep its pair and drop ours.
 ShaderPair rememberShaderPair(RecompD3dPresenter *presenter, uint64_t key, ShaderPair pair)
 {
     std::lock_guard<std::mutex> lock(presenter->shader_mutex);
@@ -3836,7 +3903,19 @@ ShaderPair rememberShaderPair(RecompD3dPresenter *presenter, uint64_t key, Shade
     return it->second;
 }
 
-thread_local bool precompiling; // the boot-shader thread, whose builds hold up no frame
+SDL_GPUShader *rememberSpirvShader(RecompD3dPresenter *presenter,
+                                   std::unordered_map<uint64_t, SDL_GPUShader *> &cache,
+                                   uint64_t key, SDL_GPUShader *shader)
+{
+    std::lock_guard<std::mutex> lock(presenter->shader_mutex);
+    const auto [it, inserted] = cache.emplace(key, shader);
+    if (!inserted && shader) {
+        SDL_ReleaseGPUShader(presenter->device, shader);
+    }
+    return it->second;
+}
+
+thread_local bool precompiling; // precompile worker threads, whose builds hold up no frame
 
 // A build on the render thread holds up the frame that needed it; logged on every return.
 struct ShaderBuildLog {
@@ -3852,9 +3931,163 @@ struct ShaderBuildLog {
     }
 };
 
+uint64_t computeSpirvVsKey(const ShaderDesc &desc, bool simple_water)
+{
+    const bool use_extra_stages = desc.has_pixel_shader || desc.has_fixed_stages;
+    uint64_t k = 0xcbf29ce484222325ull;
+    const auto mix64 = [&](uint64_t v) { k ^= v; k *= 0x100000001b3ull; };
+    mix64(desc.has_program_attrs ? 0u : desc.fvf);
+    mix64(desc.program_count);
+    if (desc.program_count && desc.program_tokens) {
+        mix64(programHash(desc.program_tokens, desc.program_count));
+    }
+    if (desc.has_program_attrs && desc.program_attrs) {
+        mix64(recomp_d3d_program_attrs_hash(desc.program_attrs));
+    }
+    const uint64_t flags =
+        (static_cast<uint64_t>(desc.has_program_attrs) << 0) |
+        (static_cast<uint64_t>(use_extra_stages) << 1) |
+        (static_cast<uint64_t>(!desc.program_count && desc.has_tex_transforms) << 2) |
+        (static_cast<uint64_t>(desc.is_point_list) << 3) |
+        (static_cast<uint64_t>(!use_extra_stages && !desc.has_program_attrs && simple_water) << 4);
+    mix64(flags);
+    return k;
+}
+
+uint64_t computeSpirvFsKey(const RecompD3dVertexLayout &layout, const ShaderDesc &desc, bool simple_water)
+{
+    const bool use_extra_stages = desc.has_pixel_shader || desc.has_fixed_stages;
+    const bool two_sided = desc.has_program_attrs && desc.program_count && desc.program_tokens &&
+        recomp_d3d_vertex_program_uses_back_color(desc.program_tokens, desc.program_count);
+    uint64_t k = 0x84222325cbf29ce4ull;
+    const auto mix64 = [&](uint64_t v) { k ^= v; k *= 0x100000001b3ull; };
+    if (use_extra_stages) {
+        if (desc.has_pixel_shader && desc.pixel_shader) {
+            mix64(1u);
+            mix64(recomp_d3d_pixel_shader_hash(*desc.pixel_shader));
+            mix64(two_sided ? 1u : 0u);
+        } else {
+            const bool has_specular = !desc.has_program_attrs && layout.specular_offset != RECOMP_D3D_FVF_ABSENT;
+            mix64(2u);
+            mix64((static_cast<uint64_t>(layout.pretransformed) << 0) |
+                  (static_cast<uint64_t>(has_specular) << 1) |
+                  (static_cast<uint64_t>(desc.is_point_list) << 2));
+        }
+    } else {
+        const bool has_diffuse = !desc.has_program_attrs && layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT;
+        const bool four_coords = !desc.has_program_attrs && (layout.texcoord_count == 4u);
+        const bool two_coords = !desc.has_program_attrs && (layout.texcoord_count == 2u);
+        mix64(3u);
+        mix64((static_cast<uint64_t>(has_diffuse) << 0) |
+              (static_cast<uint64_t>(four_coords) << 1) |
+              (static_cast<uint64_t>(two_coords) << 2) |
+              (static_cast<uint64_t>(desc.program_count != 0u) << 3) |
+              (static_cast<uint64_t>(simple_water) << 4) |
+              (static_cast<uint64_t>(desc.has_program_attrs) << 5) |
+              (static_cast<uint64_t>(desc.has_tex_transforms) << 6));
+    }
+    return k;
+}
+
+SDL_GPUShader *getOrCreateSpirvVertexShader(RecompD3dPresenter *presenter,
+                                            const RecompD3dVertexLayout &layout,
+                                            const ShaderDesc &desc,
+                                            bool *out_cached = nullptr,
+                                            bool *out_built = nullptr)
+{
+    if (out_cached) *out_cached = true;
+    if (out_built) *out_built = false;
+    if (desc.program_count && !desc.has_program_attrs && desc.fvf != 0x112u) {
+        return nullptr;
+    }
+    const uint64_t vs_key = computeSpirvVsKey(desc, presenter->simple_water);
+    {
+        std::lock_guard<std::mutex> lock(presenter->shader_mutex);
+        auto it = presenter->vs_cache.find(vs_key);
+        if (it != presenter->vs_cache.end()) {
+            return it->second;
+        }
+    }
+    if (out_built) *out_built = true;
+    const ShaderBuildLog log{desc.fvf, vs_key};
+    const std::string vs_source = buildGlslVertexShader(layout, desc, presenter->simple_water);
+    if (vs_source.empty()) return rememberSpirvShader(presenter, presenter->vs_cache, vs_key, nullptr);
+    const std::vector<uint32_t> vs_spv = compileGlslToSpirv(vs_source, SDL_GPU_SHADERSTAGE_VERTEX, out_cached);
+    if (vs_spv.empty()) {
+        std::fprintf(stderr, "[presenter] failed to compile GLSL->SPIR-V VS fvf=0x%08X\n", desc.fvf);
+        return rememberSpirvShader(presenter, presenter->vs_cache, vs_key, nullptr);
+    }
+    const Uint32 vs_ubos = (desc.program_count || desc.has_tex_transforms) ? 2u : 1u;
+    SDL_GPUShaderCreateInfo vs_info{};
+    vs_info.code_size = vs_spv.size() * sizeof(uint32_t);
+    vs_info.code = reinterpret_cast<const Uint8 *>(vs_spv.data());
+    vs_info.entrypoint = "main";
+    vs_info.format = SDL_GPU_SHADERFORMAT_SPIRV;
+    vs_info.stage = SDL_GPU_SHADERSTAGE_VERTEX;
+    vs_info.num_uniform_buffers = vs_ubos;
+    SDL_GPUShader *vs = SDL_CreateGPUShader(presenter->device, &vs_info);
+    if (!vs) {
+        std::fprintf(stderr, "[presenter] failed to create SPIR-V VS fvf=0x%08X: %s\n", desc.fvf, SDL_GetError());
+        return rememberSpirvShader(presenter, presenter->vs_cache, vs_key, nullptr);
+    }
+    return rememberSpirvShader(presenter, presenter->vs_cache, vs_key, vs);
+}
+
+SDL_GPUShader *getOrCreateSpirvFragmentShader(RecompD3dPresenter *presenter,
+                                              const RecompD3dVertexLayout &layout,
+                                              const ShaderDesc &desc,
+                                              bool *out_cached = nullptr,
+                                              bool *out_built = nullptr)
+{
+    if (out_cached) *out_cached = true;
+    if (out_built) *out_built = false;
+    const uint64_t fs_key = computeSpirvFsKey(layout, desc, presenter->simple_water);
+    {
+        std::lock_guard<std::mutex> lock(presenter->shader_mutex);
+        auto it = presenter->fs_cache.find(fs_key);
+        if (it != presenter->fs_cache.end()) {
+            return it->second;
+        }
+    }
+    if (out_built) *out_built = true;
+    const ShaderBuildLog log{desc.fvf, fs_key};
+    const std::string fs_source = buildGlslFragmentShader(layout, desc, presenter->simple_water);
+    if (fs_source.empty()) return rememberSpirvShader(presenter, presenter->fs_cache, fs_key, nullptr);
+    const std::vector<uint32_t> fs_spv = compileGlslToSpirv(fs_source, SDL_GPU_SHADERSTAGE_FRAGMENT, out_cached);
+    if (fs_spv.empty()) {
+        std::fprintf(stderr, "[presenter] failed to compile GLSL->SPIR-V FS fvf=0x%08X\n", desc.fvf);
+        return rememberSpirvShader(presenter, presenter->fs_cache, fs_key, nullptr);
+    }
+    const bool use_extra_stages = desc.has_pixel_shader || desc.has_fixed_stages;
+    const Uint32 fs_ubos = use_extra_stages ? 2u : 1u;
+    const Uint32 fs_samplers = use_extra_stages ? 4u : (presenter->simple_water ? 2u : 4u);
+    SDL_GPUShaderCreateInfo fs_info{};
+    fs_info.code_size = fs_spv.size() * sizeof(uint32_t);
+    fs_info.code = reinterpret_cast<const Uint8 *>(fs_spv.data());
+    fs_info.entrypoint = "main";
+    fs_info.format = SDL_GPU_SHADERFORMAT_SPIRV;
+    fs_info.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
+    fs_info.num_samplers = fs_samplers;
+    fs_info.num_uniform_buffers = fs_ubos;
+    SDL_GPUShader *fs = SDL_CreateGPUShader(presenter->device, &fs_info);
+    if (!fs) {
+        std::fprintf(stderr, "[presenter] failed to create SPIR-V FS fvf=0x%08X: %s\n", desc.fvf, SDL_GetError());
+        return rememberSpirvShader(presenter, presenter->fs_cache, fs_key, nullptr);
+    }
+    return rememberSpirvShader(presenter, presenter->fs_cache, fs_key, fs);
+}
+
 ShaderPair getOrCreateShaderPair(RecompD3dPresenter *presenter, const RecompD3dVertexLayout &layout,
                                  const ShaderDesc &desc)
 {
+    if (presenter->use_spirv) {
+        SDL_GPUShader *vs = getOrCreateSpirvVertexShader(presenter, layout, desc);
+        if (!vs) return {};
+        SDL_GPUShader *fs = getOrCreateSpirvFragmentShader(presenter, layout, desc);
+        if (!fs) return {};
+        return {vs, fs};
+    }
+
     uint64_t shader_key = desc.fvf ^ (static_cast<uint64_t>(desc.program_count) << 32);
     if (desc.program_count && desc.program_tokens) {
         shader_key ^= programHash(desc.program_tokens, desc.program_count);
@@ -3886,52 +4119,6 @@ ShaderPair getOrCreateShaderPair(RecompD3dPresenter *presenter, const RecompD3dV
     const bool use_extra_stages = desc.has_pixel_shader || desc.has_fixed_stages;
     const Uint32 vs_ubos = (desc.program_count || desc.has_tex_transforms) ? 2u : 1u;
     const Uint32 fs_ubos = use_extra_stages ? 2u : 1u;
-    const Uint32 fs_samplers = use_extra_stages ? 4u : (presenter->simple_water ? 2u : 4u);
-
-    if (presenter->use_spirv) {
-        const std::string vs_source = buildGlslVertexShader(layout, desc, presenter->simple_water);
-        if (vs_source.empty()) return rememberShaderPair(presenter, shader_key, {});
-        const std::string fs_source = buildGlslFragmentShader(layout, desc, presenter->simple_water);
-        if (fs_source.empty()) return rememberShaderPair(presenter, shader_key, {});
-        const std::vector<uint32_t> vs_spv = compileGlslToSpirv(vs_source, SDL_GPU_SHADERSTAGE_VERTEX);
-        const std::vector<uint32_t> fs_spv = compileGlslToSpirv(fs_source, SDL_GPU_SHADERSTAGE_FRAGMENT);
-        if (vs_spv.empty() || fs_spv.empty()) {
-            std::fprintf(stderr, "[presenter] failed to compile GLSL->SPIR-V shader fvf=0x%08X\n", desc.fvf);
-            return rememberShaderPair(presenter, shader_key, {});
-        }
-        const uint32_t *vs_code = vs_spv.data();
-        const size_t vs_size = vs_spv.size() * sizeof(uint32_t);
-        const uint32_t *fs_code = fs_spv.data();
-        const size_t fs_size = fs_spv.size() * sizeof(uint32_t);
-
-        SDL_GPUShaderCreateInfo vs_info{};
-        vs_info.code_size = vs_size;
-        vs_info.code = reinterpret_cast<const Uint8 *>(vs_code);
-        vs_info.entrypoint = "main";
-        vs_info.format = SDL_GPU_SHADERFORMAT_SPIRV;
-        vs_info.stage = SDL_GPU_SHADERSTAGE_VERTEX;
-        vs_info.num_uniform_buffers = vs_ubos;
-        SDL_GPUShader *vs = SDL_CreateGPUShader(presenter->device, &vs_info);
-
-        SDL_GPUShaderCreateInfo fs_info{};
-        fs_info.code_size = fs_size;
-        fs_info.code = reinterpret_cast<const Uint8 *>(fs_code);
-        fs_info.entrypoint = "main";
-        fs_info.format = SDL_GPU_SHADERFORMAT_SPIRV;
-        fs_info.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
-        fs_info.num_samplers = fs_samplers;
-        fs_info.num_uniform_buffers = fs_ubos;
-        SDL_GPUShader *fs = SDL_CreateGPUShader(presenter->device, &fs_info);
-
-        if (!vs || !fs) {
-            std::fprintf(stderr, "[presenter] failed to create SPIR-V shader fvf=0x%08X: %s\n", desc.fvf, SDL_GetError());
-            if (vs) SDL_ReleaseGPUShader(presenter->device, vs);
-            if (fs) SDL_ReleaseGPUShader(presenter->device, fs);
-            return rememberShaderPair(presenter, shader_key, {});
-        }
-
-        return rememberShaderPair(presenter, shader_key, {vs, fs});
-    }
 
     std::string msl = buildMslShader(layout, desc);
     if (msl.empty()) return rememberShaderPair(presenter, shader_key, {});
@@ -3946,7 +4133,7 @@ ShaderPair getOrCreateShaderPair(RecompD3dPresenter *presenter, const RecompD3dV
 
     SDL_GPUShaderCreateInfo fs_info{};
     fs_info.code_size = msl.size();
-    fs_info.code = reinterpret_cast<const Uint8 *>(msl.c_str());
+    fs_info.code = reinterpret_cast<const Uint8 *>(fs_info.code_size ? msl.c_str() : "");
     fs_info.entrypoint = "ps_main";
     fs_info.format = SDL_GPU_SHADERFORMAT_MSL;
     fs_info.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
@@ -3964,13 +4151,15 @@ ShaderPair getOrCreateShaderPair(RecompD3dPresenter *presenter, const RecompD3dV
     return rememberShaderPair(presenter, shader_key, {vs, fs});
 }
 
-constexpr uint32_t kPipelineCacheMagic = 0x50545036u; // "PTP6"
+constexpr uint32_t kPipelineCacheMagic = 0x50545037u; // "PTP7"
 
 std::string pipelineCachePath()
 {
-    const char *dir = std::getenv("PROJECTTENSHIN_SHADER_CACHE");
-    if (!dir || dir[0] == '\0') return {};
-    return std::string(dir) + "/pipelines_v6.bin";
+    const std::string dir = projecttenshin::vulkan::resolve_shader_cache_dir();
+    if (dir.empty()) return {};
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return dir + "/pipelines_v7.bin";
 }
 
 void appendPipelineCacheRecord(const PipelineKey &pkey,
@@ -4192,79 +4381,871 @@ SDL_GPUGraphicsPipeline *createPipelineForKey(RecompD3dPresenter *presenter,
     return result;
 }
 
-void precompileBootShaders(RecompD3dPresenter *p)
+struct ShpVertexShaderEntry {
+    uint32_t index = 0u;
+    uint32_t fvf = 0u;
+    uint32_t stride = 0u;
+    uint32_t count = 0u;
+    bool two_sided = false;
+    bool writes_point_size = false;
+    RecompD3dProgramAttr attrs[16]{};
+    uint64_t attrs_hash = 0u;
+    uint64_t prog_hash = 0u;
+    std::vector<uint32_t> tokens; // count * 4
+};
+
+struct ShpPixelShaderEntry {
+    uint32_t index = 0u;
+    RecompD3dPixelShader ps{};
+    uint64_t ps_hash = 0u;
+};
+
+struct ShpPack {
+    std::vector<ShpVertexShaderEntry> vs; // indexed by SHP1 VS index (count==0 if empty)
+    std::vector<ShpPixelShaderEntry> ps;  // indexed by SHP1 PS index (enabled==false if empty)
+    uint32_t valid_vs = 0u;
+    uint32_t valid_ps = 0u;
+};
+
+// Matches XDK 4928 D3DXDeclaratorFromFVF (stream_count = 1) exactly.
+uint32_t buildPdoProgramAttrsFromFvf(uint32_t fvf, RecompD3dProgramAttr attrs[16])
 {
-    precompiling = true;
-    for (const uint32_t fvf : kBootDrawFvfs) {
-        if (p->precompile_stop.load()) return;
+    std::memset(attrs, 0, 16u * sizeof(RecompD3dProgramAttr));
+    uint32_t reg = 0u;
+    uint32_t off = 0u;
+    const auto add = [&](uint8_t type, uint32_t size) {
+        if (reg < 16u) {
+            attrs[reg].type = type;
+            attrs[reg].stream = 0u;
+            attrs[reg].offset = static_cast<uint16_t>(off);
+        }
+        ++reg;
+        off += size;
+    };
+    const uint32_t pos = fvf & 0x0eu;
+    const bool last_ub4 = (fvf & 0x1000u) != 0u;
+    switch (pos) {
+    case 0x02u: add(0x32u, 12u); break;
+    case 0x04u: add(0x42u, 16u); break;
+    case 0x06u:
+        add(0x32u, 12u);
+        add(last_ub4 ? 0x44u : 0x12u, 4u);
+        break;
+    case 0x08u:
+        add(0x32u, 12u);
+        if (last_ub4) { add(0x12u, 4u); add(0x44u, 4u); } else { add(0x22u, 8u); }
+        break;
+    case 0x0au:
+        add(0x32u, 12u);
+        if (last_ub4) { add(0x22u, 8u); add(0x44u, 4u); } else { add(0x32u, 12u); }
+        break;
+    case 0x0cu:
+        add(0x32u, 12u);
+        if (last_ub4) { add(0x32u, 12u); add(0x44u, 4u); } else { add(0x42u, 16u); }
+        break;
+    default:
+        return 0u;
+    }
+    if (fvf & 0x10u) add(0x32u, 12u);
+    if (fvf & 0x40u) add(0x40u, 4u);
+    if (fvf & 0x80u) add(0x40u, 4u);
+    const uint32_t ntex = (fvf & 0x0f00u) >> 8u;
+    for (uint32_t t = 0u; t < ntex && t < 4u; ++t) add(0x22u, 8u);
+    return off;
+}
+
+bool loadShpShaderPack(ShpPack &out)
+{
+    const char *disc_dir = std::getenv("RECOMP_DISC_DIR");
+    if (!disc_dir || disc_dir[0] == '\0') return false;
+    std::filesystem::path shp_path = std::filesystem::path(disc_dir) / "shader_all.shp";
+    std::error_code ec;
+    if (!std::filesystem::exists(shp_path, ec)) {
+        shp_path = std::filesystem::path(disc_dir) / "SHADER_ALL.SHP";
+        if (!std::filesystem::exists(shp_path, ec)) return false;
+    }
+    std::ifstream in(shp_path, std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    const std::streamsize file_sz = in.tellg();
+    if (file_sz < 32 || file_sz > 16 * 1024 * 1024) return false;
+    std::vector<uint8_t> data(static_cast<size_t>(file_sz));
+    in.seekg(0, std::ios::beg);
+    if (!in.read(reinterpret_cast<char *>(data.data()), file_sz)) return false;
+
+    if (std::memcmp(data.data(), "SHP1", 4u) != 0) return false;
+    auto rd32 = [&](size_t off) -> uint32_t {
+        uint32_t v = 0u;
+        std::memcpy(&v, data.data() + off, 4u);
+        return v;
+    };
+    const uint32_t hdr_sz = rd32(4u);
+    const uint32_t vs_ent_sz = rd32(8u);
+    const uint32_t ps_ent_sz = rd32(12u);
+    const uint32_t n_vs = rd32(16u);
+    const uint32_t n_ps = rd32(20u);
+    const uint32_t vs_off = rd32(24u);
+    const uint32_t ps_off = rd32(28u);
+    if (hdr_sz < 32u || vs_ent_sz < 8u || ps_ent_sz < 4u || n_vs > 1024u || n_ps > 1024u) return false;
+    const size_t ps_tbl_off = static_cast<size_t>(hdr_sz) + static_cast<size_t>(n_vs) * vs_ent_sz;
+    if (ps_tbl_off + static_cast<size_t>(n_ps) * ps_ent_sz > data.size()) return false;
+
+    out.vs.resize(n_vs);
+    size_t cur = vs_off;
+    for (uint32_t i = 0u; i < n_vs; ++i) {
+        const size_t eoff = static_cast<size_t>(hdr_sz) + static_cast<size_t>(i) * vs_ent_sz;
+        const uint32_t sz = rd32(eoff);
+        const uint32_t fvf = rd32(eoff + 4u);
+        if (sz == 0u) continue;
+        if (cur + sz > data.size()) break;
+        if (sz >= 20u && data[cur] == 0x78u && data[cur + 1u] == 0x20u) {
+            const uint32_t cnt = data[cur + 2u];
+            if (cnt > 0u && cnt <= 136u && 4u + cnt * 16u <= sz) {
+                ShpVertexShaderEntry &e = out.vs[i];
+                e.index = i;
+                e.fvf = fvf;
+                e.stride = buildPdoProgramAttrsFromFvf(fvf, e.attrs);
+                if (e.stride > 0u) {
+                    e.count = cnt;
+                    e.tokens.resize(static_cast<size_t>(cnt) * 4u);
+                    std::memcpy(e.tokens.data(), data.data() + cur + 4u, static_cast<size_t>(cnt) * 16u);
+                    const auto toks = reinterpret_cast<const uint32_t (*)[4]>(e.tokens.data());
+                    e.prog_hash = programHash(toks, cnt);
+                    e.attrs_hash = recomp_d3d_program_attrs_hash(e.attrs);
+                    e.two_sided = recomp_d3d_vertex_program_uses_back_color(toks, cnt);
+                    e.writes_point_size = recomp_d3d_vertex_program_writes_point_size(toks, cnt);
+                    ++out.valid_vs;
+                }
+            }
+        }
+        cur += sz;
+    }
+
+    out.ps.resize(n_ps);
+    cur = ps_off;
+    for (uint32_t i = 0u; i < n_ps; ++i) {
+        const uint32_t sz = rd32(ps_tbl_off + static_cast<size_t>(i) * ps_ent_sz);
+        if (sz == 0u) continue;
+        if (cur + sz > data.size()) break;
+        if (sz >= 0xf4u && std::memcmp(data.data() + cur, "PSB0", 4u) == 0) {
+            const uint8_t *src = data.data() + cur + 4u;
+            ShpPixelShaderEntry &e = out.ps[i];
+            e.index = i;
+            RecompD3dPixelShader &ps = e.ps;
+            ps = {};
+            std::memcpy(ps.alpha_inputs, src + 0x00u, 32u);
+            std::memcpy(&ps.final_abcd, src + 0x20u, 4u);
+            std::memcpy(&ps.final_efg, src + 0x24u, 4u);
+            std::memcpy(ps.constant0, src + 0x28u, 32u);
+            std::memcpy(ps.constant1, src + 0x48u, 32u);
+            std::memcpy(ps.alpha_outputs, src + 0x68u, 32u);
+            std::memcpy(ps.rgb_inputs, src + 0x88u, 32u);
+            std::memcpy(&ps.compare_mode, src + 0xa8u, 4u);
+            std::memcpy(&ps.final_constant0, src + 0xacu, 4u);
+            std::memcpy(&ps.final_constant1, src + 0xb0u, 4u);
+            std::memcpy(ps.rgb_outputs, src + 0xb4u, 32u);
+            std::memcpy(&ps.combiner_count, src + 0xd4u, 4u);
+            std::memcpy(&ps.texture_modes, src + 0xd8u, 4u);
+            std::memcpy(&ps.dot_mapping, src + 0xdcu, 4u);
+            std::memcpy(&ps.input_texture, src + 0xe0u, 4u);
+            ps.enabled = true;
+            e.ps_hash = recomp_d3d_pixel_shader_hash(ps);
+            ++out.valid_ps;
+        }
+        cur += sz;
+    }
+    return out.valid_vs > 0u || out.valid_ps > 0u;
+}
+
+// ROM-free integer index hints for common Panzer Dragoon Orta Menu & Episode 1
+// pipeline states so even the very first launch pre-warms Vulkan pipelines
+// without mid-gameplay stalls (all actual shaders come from the user's disc).
+struct PdoPipelineHint {
+    uint32_t fvf;
+    int16_t vs_idx;
+    int16_t ps_idx;
+    uint8_t tex_tf;
+    uint8_t prim;    // 0=TRILIST, 1=TRISTRIP, 2=LINELIST, 4=POINTLIST
+    uint8_t cull;    // 0=NONE, 1=CW, 2=CCW
+    uint8_t dt;
+    uint8_t dw;
+    uint8_t dfunc;   // 3=LEQUAL, 7=ALWAYS
+    uint8_t stencil;
+    uint8_t st_func; // 7=ALWAYS, 2=EQUAL, 5=NOTEQUAL
+    uint8_t st_pass; // 0=KEEP, 2=REPLACE
+    uint8_t blend;
+    uint8_t src_f;
+    uint8_t dst_f;
+    uint8_t cwm;
+};
+
+constexpr PdoPipelineHint kPdoFirstRunPipelineHints[] = {
+    // 2D HUD / menus / overlays / stencil masks
+    {0x1C4u, -1, -1, 0, 0, 0, 1, 0, 7, 0, 7, 0, 1, 4, 5, 15},
+    {0x1C4u, -1, -1, 0, 1, 0, 1, 0, 7, 0, 7, 0, 1, 4, 5, 15},
+    {0x1C4u, -1, -1, 0, 1, 0, 1, 0, 7, 0, 7, 0, 0, 1, 0, 15},
+    {0x1C4u, -1, -1, 0, 0, 0, 1, 0, 7, 0, 7, 0, 1, 4, 1, 15},
+    {0x1C4u, -1, -1, 0, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x104u, -1, -1, 0, 1, 2, 1, 0, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x144u, -1, -1, 0, 1, 0, 1, 0, 7, 0, 7, 0, 0, 1, 0, 15},
+    {0x144u, -1, -1, 0, 1, 0, 1, 0, 7, 0, 7, 0, 1, 4, 5, 15},
+    {0x044u, -1, -1, 0, 0, 0, 1, 0, 7, 1, 7, 2, 0, 1, 0, 0},
+    // Fixed-function 3D meshes, particles, lasers (LINELIST), shadow/stencil passes
+    {0x042u, -1, -1, 0, 1, 0, 1, 0, 3, 0, 7, 0, 1, 4, 1, 15},
+    {0x042u, -1, -1, 0, 1, 2, 1, 0, 3, 0, 7, 0, 1, 4, 1, 15},
+    {0x042u, -1, -1, 0, 1, 0, 1, 1, 3, 0, 7, 0, 1, 4, 1, 15},
+    {0x042u, -1, -1, 0, 1, 0, 1, 1, 3, 1, 2, 0, 1, 4, 1, 15},
+    {0x042u, -1, -1, 0, 2, 0, 1, 0, 3, 0, 7, 0, 1, 4, 1, 15},
+    {0x042u, -1, -1, 1, 1, 0, 1, 0, 3, 0, 7, 0, 1, 4, 1, 15},
+    {0x042u, -1, -1, 1, 1, 1, 1, 0, 3, 0, 7, 0, 1, 4, 1, 15},
+    {0x042u, -1, -1, 1, 1, 2, 1, 0, 3, 0, 7, 0, 1, 4, 1, 15},
+    {0x042u, -1, -1, 1, 2, 0, 1, 0, 3, 0, 7, 0, 1, 4, 1, 15},
+    {0x112u, -1, -1, 0, 1, 0, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x112u, -1, -1, 0, 1, 0, 1, 1, 3, 0, 7, 0, 0, 1, 0, 0},
+    {0x112u, -1, -1, 0, 1, 0, 1, 1, 3, 1, 5, 0, 0, 1, 0, 15},
+    {0x112u, -1, -1, 0, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 0},
+    {0x112u, -1, -1, 1, 1, 0, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x112u, -1, -1, 1, 1, 0, 1, 1, 3, 0, 7, 0, 0, 1, 0, 0},
+    {0x112u, -1, -1, 1, 1, 0, 1, 1, 3, 1, 5, 0, 0, 1, 0, 15},
+    {0x112u, -1, -1, 1, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x112u, -1, -1, 1, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 0},
+    {0x112u, -1, -1, 1, 1, 2, 1, 1, 3, 0, 7, 0, 1, 4, 5, 15},
+    {0x112u, -1, -1, 1, 1, 2, 1, 1, 3, 1, 5, 0, 0, 1, 0, 15},
+    {0x142u, -1, -1, 0, 0, 0, 1, 0, 3, 0, 7, 0, 1, 4, 1, 15},
+    {0x142u, -1, -1, 0, 0, 0, 1, 0, 3, 0, 7, 0, 1, 4, 5, 15},
+    {0x142u, -1, -1, 0, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x142u, -1, -1, 1, 1, 0, 1, 0, 3, 0, 7, 0, 1, 4, 1, 15},
+    {0x142u, -1, -1, 1, 1, 0, 1, 1, 7, 0, 7, 0, 1, 4, 1, 15},
+    {0x142u, -1, -1, 1, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x142u, -1, -1, 1, 1, 2, 1, 0, 3, 0, 7, 0, 1, 4, 1, 15},
+    {0x142u, -1, -1, 1, 1, 2, 1, 1, 7, 0, 7, 0, 1, 4, 1, 15},
+    {0x142u, -1, -1, 1, 1, 2, 1, 1, 3, 0, 7, 0, 1, 4, 5, 15},
+    {0x1D2u, -1, -1, 0, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x1D2u, -1, -1, 1, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x242u, -1, -1, 0, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x242u, -1, -1, 1, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x242u, -1, -1, 1, 1, 2, 1, 0, 3, 0, 7, 0, 1, 4, 5, 15},
+    {0x342u, -1, -1, 0, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x342u, -1, -1, 1, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x442u, -1, -1, 0, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x442u, -1, -1, 1, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    // Fixed-function VS + SHP1 PS
+    {0x112u, -1,  0, 0, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x112u, -1,  0, 1, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x112u, -1,  3, 1, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x112u, -1,  3, 1, 1, 2, 1, 1, 3, 1, 2, 0, 0, 1, 0, 15},
+    {0x112u, -1, 10, 1, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x112u, -1, 10, 1, 1, 2, 1, 1, 3, 1, 2, 0, 0, 1, 0, 15},
+    {0x242u, -1, 55, 0, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x242u, -1, 55, 1, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x2C2u, -1, 66, 1, 0, 2, 1, 1, 3, 0, 7, 0, 1, 4, 5, 15},
+    {0x342u, -1, 53, 1, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x442u, -1, 54, 0, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x4C2u, -1, 44, 1, 1, 2, 1, 0, 3, 0, 7, 0, 1, 4, 5, 15},
+    // Skinned / programmable SHP1 VS + PS & point sprites (standard + stencil variants)
+    {0x112u,  41,  0, 0, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x112u,  42,  0, 0, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x112u,  43,  0, 0, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x112u,  43,  0, 0, 1, 2, 1, 1, 3, 1, 5, 0, 0, 1, 0, 15},
+    {0x112u,  44,  0, 0, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x112u,  44,  0, 0, 1, 2, 1, 1, 3, 1, 5, 0, 0, 1, 0, 15},
+    {0x112u,  45,  0, 0, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x112u,  45,  0, 0, 1, 2, 1, 1, 3, 1, 5, 0, 0, 1, 0, 15},
+    {0x112u,  46, 19, 0, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x112u,  47, 19, 0, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x112u,  48, 19, 0, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x112u, 147,  5, 0, 1, 0, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x112u, 148,  5, 0, 1, 0, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x112u, 149,  5, 0, 1, 0, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x112u, 149,  5, 0, 1, 0, 1, 1, 3, 1, 2, 0, 0, 1, 0, 15},
+    {0x112u, 150,  5, 0, 1, 0, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x112u, 150,  5, 0, 1, 0, 1, 1, 3, 1, 2, 0, 0, 1, 0, 15},
+    {0x112u, 151,  5, 0, 1, 0, 1, 1, 3, 0, 7, 0, 0, 1, 0, 15},
+    {0x112u, 151,  5, 0, 1, 0, 1, 1, 3, 1, 2, 0, 0, 1, 0, 15},
+    {0x112u, 152, -1, 0, 1, 2, 1, 1, 3, 0, 7, 0, 0, 1, 0, 0},
+    {0x112u, 168, -1, 0, 4, 0, 1, 0, 3, 0, 7, 0, 1, 4, 1, 15},
+    {0x112u, 168, -1, 0, 4, 0, 1, 0, 3, 0, 7, 0, 1, 4, 5, 15},
+    {0x112u, 169, -1, 0, 4, 0, 1, 0, 3, 0, 7, 0, 1, 4, 1, 15},
+};
+
+struct PrecompilePipelineJob {
+    PipelineKey pkey{};
+    RecompD3dVertexLayout layout{};
+    std::vector<uint32_t> tokens;
+    bool has_attrs = false;
+    RecompD3dProgramAttr attrs[16]{};
+    bool has_ps = false;
+    RecompD3dPixelShader ps{};
+};
+
+void drawPrecompileProgressFrame(RecompD3dPresenter *p, const char *phase,
+                                 uint32_t done, uint32_t total,
+                                 uint32_t sh_cached, uint32_t sh_compiled,
+                                 uint32_t pipes_done, uint32_t pipes_total)
+{
+    SDL_GPUCommandBuffer *cmdbuf = SDL_AcquireGPUCommandBuffer(p->device);
+    if (!cmdbuf) return;
+    SDL_GPUTexture *swap_tex = nullptr;
+    Uint32 swap_w = 0u, swap_h = 0u;
+    if (SDL_WaitAndAcquireGPUSwapchainTexture(cmdbuf, p->window, &swap_tex, &swap_w, &swap_h) &&
+        swap_tex && swap_w > 0u && swap_h > 0u) {
+        SDL_GPUColorTargetInfo clear_info{};
+        clear_info.texture = swap_tex;
+        clear_info.load_op = SDL_GPU_LOADOP_CLEAR;
+        clear_info.store_op = SDL_GPU_STOREOP_STORE;
+        clear_info.clear_color = {0.03f, 0.05f, 0.09f, 1.0f};
+        if (SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmdbuf, &clear_info, 1, nullptr)) {
+            SDL_EndGPURenderPass(pass);
+        }
+        RecompOverlayText text{};
+        recomp_overlay_clear(&text);
+        recomp_overlay_set_title(&text, "REPLICANT DRAGOON — SHADER CACHE");
+        const uint32_t pct = total > 0u ? (std::min)(100u, (done * 100u) / total) : 100u;
+        char bar[25];
+        const uint32_t filled = (pct * 20u) / 100u;
+        bar[0] = '[';
+        for (uint32_t i = 0u; i < 20u; ++i) bar[1u + i] = (i < filled) ? '#' : '-';
+        bar[21] = ']';
+        bar[22] = '\0';
+        recomp_overlay_add_line(&text, "%s", phase);
+        recomp_overlay_add_line(&text, "%s %3u%%", bar, pct);
+        recomp_overlay_add_line(&text, "Shaders: %u cached | %u compiled", sh_cached, sh_compiled);
+        if (pipes_total > 0u) {
+            recomp_overlay_add_line(&text, "Pipelines: %u / %u ready", pipes_done, pipes_total);
+        }
+        recomp_overlay_set_hint(&text, "Precompiling shaders for locked 60 FPS — existing cache is skipped automatically.");
+        recomp_overlay_sdl_gpu_draw(p->device, p->window, cmdbuf, swap_tex, swap_w, swap_h, &text);
+    }
+    SDL_SubmitGPUCommandBuffer(cmdbuf);
+}
+
+void precompileAllBeforeBoot(RecompD3dPresenter *p, bool headless)
+{
+    const char *skip_env = std::getenv("RECOMP_SKIP_PRECOMPILE");
+    if (skip_env && std::strcmp(skip_env, "1") == 0) return;
+    const char *force_env = std::getenv("RECOMP_FORCE_PRECOMPILE");
+    const bool force_run = force_env && std::strcmp(force_env, "1") == 0;
+    if (headless && !force_run) return;
+
+    const auto t_start = std::chrono::steady_clock::now();
+    p->precompile_stop.store(false, std::memory_order_relaxed);
+
+    // 1. Load optional SHP1 shader pack from the user's legal disc folder (100% ROM-free).
+    ShpPack shp{};
+    const bool has_shp = loadShpShaderPack(shp);
+
+    // 2. Build independent VS & FS shader work queues (SPIR-V) or MSL pair queue.
+    struct ShaderJob {
+        bool is_fs = false;
         RecompD3dVertexLayout layout{};
-        if (!recomp_d3d_fvf_layout(fvf, &layout)) continue;
-        ShaderDesc sdesc{};
-        sdesc.fvf = fvf;
-        getOrCreateShaderPair(p, layout, sdesc);
-        if (fvf == 0x042u || fvf == 0x142u || fvf == 0x242u || fvf == 0x1D2u) {
-            if (p->precompile_stop.load()) return;
-            sdesc.has_tex_transforms = true;
-            getOrCreateShaderPair(p, layout, sdesc);
-            if (p->precompile_stop.load()) return;
-            sdesc.has_fixed_stages = true;
-            getOrCreateShaderPair(p, layout, sdesc);
-            if (p->precompile_stop.load()) return;
-            sdesc.has_tex_transforms = false;
-            getOrCreateShaderPair(p, layout, sdesc);
+        ShaderDesc desc{};
+        // Owning storage indices into shp (-1 if fixed-function)
+        int32_t shp_vs_idx = -1;
+        int32_t shp_ps_idx = -1;
+    };
+    std::vector<ShaderJob> shader_jobs;
+    shader_jobs.reserve(512u);
+
+    if (p->use_spirv) {
+        // Fixed-function VS variants
+        for (const uint32_t fvf : kBootDrawFvfs) {
+            RecompD3dVertexLayout layout{};
+            if (!recomp_d3d_fvf_layout(fvf, &layout)) continue;
+            if (has_shp) {
+                ShaderJob j{};
+                j.is_fs = false;
+                j.layout = layout;
+                j.desc.fvf = fvf;
+                j.desc.has_fixed_stages = true;
+                shader_jobs.push_back(j);
+                if (!layout.pretransformed) {
+                    j.desc.has_tex_transforms = true;
+                    shader_jobs.push_back(j);
+                }
+            } else {
+                ShaderJob j{};
+                j.is_fs = false;
+                j.layout = layout;
+                j.desc.fvf = fvf;
+                shader_jobs.push_back(j);
+                j.desc.has_fixed_stages = true;
+                shader_jobs.push_back(j);
+                if (!layout.pretransformed) {
+                    j.desc.has_tex_transforms = true;
+                    shader_jobs.push_back(j);
+                }
+            }
+        }
+        // Fixed-function FS variants (PDO uses only 6 unique FS for all fixed-function draws!)
+        {
+            const uint32_t ff_fs_fvfs[4] = {0x142u, 0x1D2u, 0x144u, 0x1C4u};
+            for (uint32_t fvf : ff_fs_fvfs) {
+                RecompD3dVertexLayout layout{};
+                if (!recomp_d3d_fvf_layout(fvf, &layout)) continue;
+                ShaderJob j{};
+                j.is_fs = true;
+                j.layout = layout;
+                j.desc.fvf = fvf;
+                j.desc.has_fixed_stages = true;
+                shader_jobs.push_back(j);
+            }
+            // Point-list fixed-function FS
+            {
+                RecompD3dVertexLayout layout{};
+                layout.normal_offset = RECOMP_D3D_FVF_ABSENT;
+                layout.diffuse_offset = RECOMP_D3D_FVF_ABSENT;
+                layout.specular_offset = RECOMP_D3D_FVF_ABSENT;
+                layout.texcoord_offset = RECOMP_D3D_FVF_ABSENT;
+                ShaderJob j{};
+                j.is_fs = true;
+                j.layout = layout;
+                j.desc.fvf = 0x112u;
+                j.desc.has_program_attrs = true;
+                j.desc.has_fixed_stages = true;
+                j.desc.is_point_list = true;
+                shader_jobs.push_back(j);
+            }
+        }
+        // All 181 VS + all 89 PS from disc/shader_all.shp
+        if (has_shp) {
+            for (const auto &v : shp.vs) {
+                if (v.count == 0u) continue;
+                ShaderJob j{};
+                j.is_fs = false;
+                j.shp_vs_idx = static_cast<int32_t>(v.index);
+                j.layout.stride = v.stride;
+                j.layout.normal_offset = RECOMP_D3D_FVF_ABSENT;
+                j.layout.diffuse_offset = RECOMP_D3D_FVF_ABSENT;
+                j.layout.specular_offset = RECOMP_D3D_FVF_ABSENT;
+                j.layout.texcoord_offset = RECOMP_D3D_FVF_ABSENT;
+                j.desc.fvf = 0x112u;
+                j.desc.program_count = v.count;
+                j.desc.has_program_attrs = true;
+                j.desc.has_fixed_stages = true;
+                shader_jobs.push_back(j);
+                if (v.writes_point_size || v.index == 168u || v.index == 169u) {
+                    j.desc.is_point_list = true;
+                    shader_jobs.push_back(j);
+                }
+            }
+            // Find any two-sided VS index so we can also precompile two_sided FS variants cleanly
+            int32_t any_two_sided_vs = -1;
+            for (const auto &v : shp.vs) {
+                if (v.count > 0u && v.two_sided) {
+                    any_two_sided_vs = static_cast<int32_t>(v.index);
+                    break;
+                }
+            }
+            for (const auto &ps : shp.ps) {
+                if (!ps.ps.enabled) continue;
+                ShaderJob j{};
+                j.is_fs = true;
+                j.shp_ps_idx = static_cast<int32_t>(ps.index);
+                j.layout.normal_offset = RECOMP_D3D_FVF_ABSENT;
+                j.layout.diffuse_offset = RECOMP_D3D_FVF_ABSENT;
+                j.layout.specular_offset = RECOMP_D3D_FVF_ABSENT;
+                j.layout.texcoord_offset = RECOMP_D3D_FVF_ABSENT;
+                j.desc.fvf = 0x112u;
+                j.desc.has_pixel_shader = true;
+                shader_jobs.push_back(j);
+                if (any_two_sided_vs >= 0 && ps.index < 24u) {
+                    j.shp_vs_idx = any_two_sided_vs;
+                    j.desc.has_program_attrs = true;
+                    j.desc.program_count = shp.vs[static_cast<size_t>(any_two_sided_vs)].count;
+                    shader_jobs.push_back(j);
+                }
+            }
         }
     }
-    // Pre-warm all previously recorded Vulkan graphics pipelines on the background thread
-    // so 3D stages hit zero synchronous vkCreateGraphicsPipelines stalls.
-    const std::string path = pipelineCachePath();
-    if (path.empty()) return;
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return;
-    uint32_t prewarmed = 0u;
-    std::vector<uint32_t> token_buf;
-    RecompD3dProgramAttr attrs_buf[16]{};
-    RecompD3dPixelShader ps_buf{};
-    while (!p->precompile_stop.load()) {
-        uint32_t magic = 0u;
-        PipelineKey pkey{};
-        if (!in.read(reinterpret_cast<char *>(&magic), sizeof(magic))) break;
-        if (magic != kPipelineCacheMagic) break;
-        if (!in.read(reinterpret_cast<char *>(&pkey), sizeof(pkey))) break;
-        if (pkey.program_count > 136u) break;
-        const uint32_t (*tokens)[4] = nullptr;
-        if (pkey.program_count > 0u) {
-            token_buf.resize(static_cast<size_t>(pkey.program_count) * 4u);
-            if (!in.read(reinterpret_cast<char *>(token_buf.data()),
-                         static_cast<std::streamsize>(token_buf.size() * sizeof(uint32_t)))) break;
-            tokens = reinterpret_cast<const uint32_t (*)[4]>(token_buf.data());
-        }
-        const RecompD3dProgramAttr *attrs = nullptr;
-        if (pkey.has_program_attrs) {
-            if (!in.read(reinterpret_cast<char *>(attrs_buf), sizeof(attrs_buf))) break;
-            attrs = attrs_buf;
-        }
-        const RecompD3dPixelShader *ps = nullptr;
-        if (pkey.pixel_shader_hash != 0u) {
-            if (!in.read(reinterpret_cast<char *>(&ps_buf), sizeof(ps_buf))) break;
-            ps = &ps_buf;
-        }
-        RecompD3dVertexLayout layout{};
-        if (pkey.has_program_attrs) {
-            layout.stride = pkey.vertex_stride;
-            layout.normal_offset = RECOMP_D3D_FVF_ABSENT;
-            layout.diffuse_offset = RECOMP_D3D_FVF_ABSENT;
-            layout.specular_offset = RECOMP_D3D_FVF_ABSENT;
-            layout.texcoord_offset = RECOMP_D3D_FVF_ABSENT;
-        } else if (!recomp_d3d_fvf_layout(pkey.fvf, &layout)) {
-            continue;
-        }
-        if (createPipelineForKey(p, pkey, layout, tokens, attrs, ps, false) != nullptr) {
-            ++prewarmed;
+
+    // 3. Load persisted pipelines from pipelines_v7.bin (deduplicating & adapting depth/MSAA).
+    std::vector<PrecompilePipelineJob> pipe_jobs;
+    std::unordered_set<PipelineKey, PipelineKeyHash> seen_pipes;
+    const std::string pcache_path = pipelineCachePath();
+    bool had_duplicates = false;
+    if (!pcache_path.empty()) {
+        std::ifstream in(pcache_path, std::ios::binary);
+        if (in) {
+            while (in) {
+                uint32_t magic = 0u;
+                PipelineKey pkey{};
+                if (!in.read(reinterpret_cast<char *>(&magic), sizeof(magic))) break;
+                if (magic != kPipelineCacheMagic) break;
+                if (!in.read(reinterpret_cast<char *>(&pkey), sizeof(pkey))) break;
+                if (pkey.program_count > 136u) break;
+                PrecompilePipelineJob pj{};
+                pj.pkey = pkey;
+                if (pkey.program_count > 0u) {
+                    pj.tokens.resize(static_cast<size_t>(pkey.program_count) * 4u);
+                    if (!in.read(reinterpret_cast<char *>(pj.tokens.data()),
+                                 static_cast<std::streamsize>(pj.tokens.size() * sizeof(uint32_t)))) break;
+                }
+                if (pkey.has_program_attrs) {
+                    if (!in.read(reinterpret_cast<char *>(pj.attrs), sizeof(pj.attrs))) break;
+                    pj.has_attrs = true;
+                }
+                if (pkey.pixel_shader_hash != 0u) {
+                    if (!in.read(reinterpret_cast<char *>(&pj.ps), sizeof(pj.ps))) break;
+                    pj.has_ps = true;
+                }
+                // Adapt cached depth format if user switched depth preference (e.g. D32S8 <-> D24S8).
+                if (pj.pkey.depth_format != SDL_GPU_TEXTUREFORMAT_INVALID &&
+                    pj.pkey.depth_format != SDL_GPU_TEXTUREFORMAT_D32_FLOAT) {
+                    pj.pkey.depth_format = p->depth_format;
+                }
+                if (pj.pkey.has_program_attrs) {
+                    pj.layout.stride = pj.pkey.vertex_stride;
+                    pj.layout.normal_offset = RECOMP_D3D_FVF_ABSENT;
+                    pj.layout.diffuse_offset = RECOMP_D3D_FVF_ABSENT;
+                    pj.layout.specular_offset = RECOMP_D3D_FVF_ABSENT;
+                    pj.layout.texcoord_offset = RECOMP_D3D_FVF_ABSENT;
+                } else if (!recomp_d3d_fvf_layout(pj.pkey.fvf, &pj.layout)) {
+                    continue;
+                }
+                if (seen_pipes.insert(pj.pkey).second) {
+                    pipe_jobs.push_back(std::move(pj));
+                } else {
+                    had_duplicates = true;
+                }
+            }
         }
     }
+    if (had_duplicates && !pcache_path.empty()) {
+        // Compact duplicate records out of pipelines_v7.bin atomically.
+        const std::string tmp = pcache_path + ".compact";
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (out) {
+            for (const auto &pj : pipe_jobs) {
+                const uint32_t magic = kPipelineCacheMagic;
+                out.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
+                out.write(reinterpret_cast<const char *>(&pj.pkey), sizeof(pj.pkey));
+                if (pj.pkey.program_count > 0u) {
+                    out.write(reinterpret_cast<const char *>(pj.tokens.data()),
+                              static_cast<std::streamsize>(pj.tokens.size() * sizeof(uint32_t)));
+                }
+                if (pj.has_attrs) {
+                    out.write(reinterpret_cast<const char *>(pj.attrs), sizeof(pj.attrs));
+                }
+                if (pj.has_ps) {
+                    out.write(reinterpret_cast<const char *>(&pj.ps), sizeof(pj.ps));
+                }
+            }
+            out.close();
+            std::error_code ec;
+            std::filesystem::rename(tmp, pcache_path, ec);
+        }
+    }
+
+    // 4. Add first-run ROM-free PDO pipeline hints (deduplicated against pipelines_v7.bin).
+    if (has_shp) {
+        for (const auto &h : kPdoFirstRunPipelineHints) {
+            PrecompilePipelineJob pj{};
+            PipelineKey &k = pj.pkey;
+            k.fvf = h.fvf;
+            k.color_format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+            k.depth_format = p->depth_format;
+            k.sample_count = p->msaa_samples;
+            k.primitive = static_cast<SDL_GPUPrimitiveType>(h.prim);
+            k.cull_mode = (k.primitive == SDL_GPU_PRIMITIVETYPE_POINTLIST ||
+                           k.primitive == SDL_GPU_PRIMITIVETYPE_LINELIST)
+                ? RECOMP_D3D_CULL_NONE : static_cast<RecompD3dCullMode>(h.cull);
+            k.depth_test_enable = (h.dt != 0u);
+            k.depth_write_enable = (h.dw != 0u);
+            k.depth_func = static_cast<RecompD3dCompareFunc>(h.dfunc);
+            k.stencil_enable = (h.stencil != 0u);
+            if (k.stencil_enable) {
+                k.stencil_func = static_cast<RecompD3dCompareFunc>(h.st_func);
+                k.stencil_pass = static_cast<RecompD3dStencilOp>(h.st_pass);
+            }
+            k.blend_enable = (h.blend != 0u);
+            k.src_factor = k.blend_enable ? static_cast<RecompD3dBlendFactor>(h.src_f) : RECOMP_D3D_BLEND_ONE;
+            k.dst_factor = k.blend_enable ? static_cast<RecompD3dBlendFactor>(h.dst_f) : RECOMP_D3D_BLEND_ZERO;
+            k.blend_op = RECOMP_D3D_BLEND_OP_ADD;
+            k.color_write_mask = h.cwm;
+
+            if (h.vs_idx >= 0) {
+                const size_t vi = static_cast<size_t>(h.vs_idx);
+                if (vi >= shp.vs.size() || shp.vs[vi].count == 0u) continue;
+                const auto &v = shp.vs[vi];
+                k.vertex_stride = v.stride;
+                k.program_count = v.count;
+                k.program_hash = v.prog_hash;
+                k.has_program_attrs = true;
+                k.program_attrs_hash = v.attrs_hash;
+                pj.tokens = v.tokens;
+                std::memcpy(pj.attrs, v.attrs, sizeof(pj.attrs));
+                pj.has_attrs = true;
+                pj.layout.stride = v.stride;
+                pj.layout.normal_offset = RECOMP_D3D_FVF_ABSENT;
+                pj.layout.diffuse_offset = RECOMP_D3D_FVF_ABSENT;
+                pj.layout.specular_offset = RECOMP_D3D_FVF_ABSENT;
+                pj.layout.texcoord_offset = RECOMP_D3D_FVF_ABSENT;
+            } else {
+                if (!recomp_d3d_fvf_layout(h.fvf, &pj.layout)) continue;
+                k.vertex_stride = pj.layout.stride;
+                k.has_tex_transforms = (h.tex_tf != 0u);
+            }
+
+            if (h.ps_idx >= 0) {
+                const size_t pi = static_cast<size_t>(h.ps_idx);
+                if (pi >= shp.ps.size() || !shp.ps[pi].ps.enabled) continue;
+                k.pixel_shader_hash = shp.ps[pi].ps_hash;
+                k.has_fixed_stages = false;
+                pj.ps = shp.ps[pi].ps;
+                pj.has_ps = true;
+            } else {
+                k.has_fixed_stages = true;
+            }
+
+            if (seen_pipes.insert(k).second) {
+                pipe_jobs.push_back(std::move(pj));
+            }
+        }
+
+        // 4b. One-time driver ISA warm-up: compile at least one VkPipeline per
+        // remaining VS (181) and PS (89) in shader_all.shp so Adreno's persistent
+        // VkPipelineCache compiles all QCOM ISA binaries before gameplay begins.
+        // Skipped automatically on subsequent launches once vk_pipeline_cache.bin exists.
+        bool vk_isa_cached = false;
+        {
+            const std::string cdir = projecttenshin::vulkan::resolve_shader_cache_dir();
+            if (!cdir.empty()) {
+                std::error_code ec;
+                const auto vkc = std::filesystem::path(cdir) / "vk_pipeline_cache.bin";
+                if (std::filesystem::exists(vkc, ec) && std::filesystem::file_size(vkc, ec) >= 65536u) {
+                    vk_isa_cached = true;
+                }
+            }
+        }
+        if (p->use_spirv && !vk_isa_cached) {
+            std::unordered_set<uint64_t> warmed_vs, warmed_ps;
+            for (const auto &pj : pipe_jobs) {
+                if (pj.pkey.program_hash != 0u) warmed_vs.insert(pj.pkey.program_hash);
+                if (pj.pkey.pixel_shader_hash != 0u) warmed_ps.insert(pj.pkey.pixel_shader_hash);
+            }
+            // Pair each unwarmed VS with an unwarmed PS (or fixed-function) so we
+            // warm both VS and PS QCOM ISA in a minimal number of pipelines.
+            std::vector<size_t> rem_vs, rem_ps;
+            for (size_t i = 0u; i < shp.vs.size(); ++i) {
+                if (shp.vs[i].count > 0u && !warmed_vs.count(shp.vs[i].prog_hash)) rem_vs.push_back(i);
+            }
+            for (size_t i = 0u; i < shp.ps.size(); ++i) {
+                if (shp.ps[i].ps.enabled && !warmed_ps.count(shp.ps[i].ps_hash)) rem_ps.push_back(i);
+            }
+            const size_t pairs = std::max(rem_vs.size(), rem_ps.size());
+            for (size_t idx = 0u; idx < pairs; ++idx) {
+                PrecompilePipelineJob pj{};
+                PipelineKey &k = pj.pkey;
+                k.fvf = 0x112u;
+                k.color_format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+                k.depth_format = p->depth_format;
+                k.sample_count = p->msaa_samples;
+                k.primitive = SDL_GPU_PRIMITIVETYPE_TRIANGLESTRIP;
+                k.cull_mode = RECOMP_D3D_CULL_COUNTER_CLOCKWISE;
+                k.depth_test_enable = true;
+                k.depth_write_enable = true;
+                k.depth_func = RECOMP_D3D_COMPARE_LESS_EQUAL;
+                k.blend_enable = false;
+                k.src_factor = RECOMP_D3D_BLEND_ONE;
+                k.dst_factor = RECOMP_D3D_BLEND_ZERO;
+                k.blend_op = RECOMP_D3D_BLEND_OP_ADD;
+                k.color_write_mask = 0x0fu;
+                if (idx < rem_vs.size()) {
+                    const auto &v = shp.vs[rem_vs[idx]];
+                    k.vertex_stride = v.stride;
+                    k.program_count = v.count;
+                    k.program_hash = v.prog_hash;
+                    k.has_program_attrs = true;
+                    k.program_attrs_hash = v.attrs_hash;
+                    pj.tokens = v.tokens;
+                    std::memcpy(pj.attrs, v.attrs, sizeof(pj.attrs));
+                    pj.has_attrs = true;
+                    pj.layout.stride = v.stride;
+                    pj.layout.normal_offset = RECOMP_D3D_FVF_ABSENT;
+                    pj.layout.diffuse_offset = RECOMP_D3D_FVF_ABSENT;
+                    pj.layout.specular_offset = RECOMP_D3D_FVF_ABSENT;
+                    pj.layout.texcoord_offset = RECOMP_D3D_FVF_ABSENT;
+                } else {
+                    if (!recomp_d3d_fvf_layout(0x112u, &pj.layout)) continue;
+                    k.vertex_stride = pj.layout.stride;
+                    k.has_tex_transforms = true;
+                }
+                if (idx < rem_ps.size()) {
+                    const auto &ps = shp.ps[rem_ps[idx]];
+                    k.pixel_shader_hash = ps.ps_hash;
+                    k.has_fixed_stages = false;
+                    pj.ps = ps.ps;
+                    pj.has_ps = true;
+                } else {
+                    k.has_fixed_stages = true;
+                }
+                if (seen_pipes.insert(k).second) {
+                    pipe_jobs.push_back(std::move(pj));
+                }
+            }
+        }
+    }
+
+    const uint32_t total_shaders = static_cast<uint32_t>(shader_jobs.size());
+    const uint32_t total_pipes = static_cast<uint32_t>(pipe_jobs.size());
+    if (total_shaders == 0u && total_pipes == 0u) return;
+
+    const unsigned hw = std::max(2u, std::thread::hardware_concurrency());
+#ifdef __ANDROID__
+    const unsigned num_threads = std::clamp(hw > 2u ? hw - 2u : 2u, 2u, 6u);
+#else
+    const unsigned num_threads = std::clamp(hw, 2u, 8u);
+#endif
+
+    std::atomic<uint32_t> next_shader{0u};
+    std::atomic<uint32_t> shaders_done{0u};
+    std::atomic<uint32_t> shaders_cached{0u};
+    std::atomic<uint32_t> shaders_compiled{0u};
+    std::atomic<uint32_t> next_pipe{0u};
+    std::atomic<uint32_t> pipes_done{0u};
+    std::atomic<uint32_t> pipes_ok{0u};
+    std::atomic<uint32_t> phase_flag{0u}; // 0=shaders, 1=pipelines
+    std::atomic<uint32_t> workers_done_phase0{0u};
+    std::atomic<unsigned> spawned_workers{0u};
+    std::atomic<bool> workers_ready{false};
+
+    auto worker_fn = [&]() {
+        precompiling = true;
+        while (!workers_ready.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        const unsigned total_w = spawned_workers.load(std::memory_order_acquire);
+        // Phase 1: compile/load all VS & FS shaders in parallel (cached .ptspv are skipped!)
+        for (;;) {
+            if (p->precompile_stop.load(std::memory_order_relaxed)) break;
+            const uint32_t idx = next_shader.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= total_shaders) break;
+            const ShaderJob &job = shader_jobs[idx];
+            ShaderDesc desc = job.desc;
+            if (job.shp_vs_idx >= 0) {
+                const auto &v = shp.vs[static_cast<size_t>(job.shp_vs_idx)];
+                desc.program_tokens = reinterpret_cast<const uint32_t (*)[4]>(v.tokens.data());
+                desc.program_attrs = v.attrs;
+            }
+            if (job.shp_ps_idx >= 0) {
+                desc.pixel_shader = &shp.ps[static_cast<size_t>(job.shp_ps_idx)].ps;
+            }
+            bool cached = true;
+            bool built = false;
+            if (job.is_fs) {
+                getOrCreateSpirvFragmentShader(p, job.layout, desc, &cached, &built);
+            } else {
+                getOrCreateSpirvVertexShader(p, job.layout, desc, &cached, &built);
+            }
+            if (built) {
+                if (cached) shaders_cached.fetch_add(1u, std::memory_order_relaxed);
+                else shaders_compiled.fetch_add(1u, std::memory_order_relaxed);
+            } else {
+                shaders_cached.fetch_add(1u, std::memory_order_relaxed);
+            }
+            shaders_done.fetch_add(1u, std::memory_order_relaxed);
+        }
+        // Barrier before Phase 2 so pipelines hit warm vs_cache / fs_cache
+        if (workers_done_phase0.fetch_add(1u, std::memory_order_acq_rel) + 1u >= total_w) {
+            phase_flag.store(1u, std::memory_order_release);
+        } else {
+            while (phase_flag.load(std::memory_order_acquire) == 0u &&
+                   !p->precompile_stop.load(std::memory_order_relaxed)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        // Phase 2: build Vulkan graphics pipelines in parallel across all cores
+        for (;;) {
+            if (p->precompile_stop.load(std::memory_order_relaxed)) break;
+            const uint32_t idx = next_pipe.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= total_pipes) break;
+            const PrecompilePipelineJob &pj = pipe_jobs[idx];
+            const uint32_t (*toks)[4] = pj.tokens.empty()
+                ? nullptr : reinterpret_cast<const uint32_t (*)[4]>(pj.tokens.data());
+            const RecompD3dProgramAttr *attrs = pj.has_attrs ? pj.attrs : nullptr;
+            const RecompD3dPixelShader *ps = pj.has_ps ? &pj.ps : nullptr;
+            if (createPipelineForKey(p, pj.pkey, pj.layout, toks, attrs, ps, false) != nullptr) {
+                pipes_ok.fetch_add(1u, std::memory_order_relaxed);
+            }
+            pipes_done.fetch_add(1u, std::memory_order_relaxed);
+        }
+    };
+
+    std::vector<std::thread> workers;
+    workers.reserve(num_threads);
+    for (unsigned i = 0u; i < num_threads; ++i) {
+        try {
+            workers.emplace_back(worker_fn);
+        } catch (const std::system_error &) {
+            break;
+        }
+    }
+    if (workers.empty()) {
+        spawned_workers.store(1u, std::memory_order_release);
+        workers_ready.store(true, std::memory_order_release);
+        worker_fn();
+    } else {
+        spawned_workers.store(static_cast<unsigned>(workers.size()), std::memory_order_release);
+        workers_ready.store(true, std::memory_order_release);
+        bool drew_ui = false;
+        while (shaders_done.load(std::memory_order_relaxed) < total_shaders ||
+               pipes_done.load(std::memory_order_relaxed) < total_pipes) {
+            if (!headless) {
+                pumpEvents(p);
+                if (p->close_requested) {
+                    p->precompile_stop.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                const double elapsed = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_start).count();
+                if (elapsed >= 80.0) {
+                    const uint32_t sd = shaders_done.load(std::memory_order_relaxed);
+                    const uint32_t pd = pipes_done.load(std::memory_order_relaxed);
+                    const uint32_t ph = phase_flag.load(std::memory_order_relaxed);
+                    const char *label = (ph == 0u) ? "Phase 1/2: Precompiling Shaders..." : "Phase 2/2: Building Pipelines...";
+                    drawPrecompileProgressFrame(
+                        p, label, sd + pd, total_shaders + total_pipes,
+                        shaders_cached.load(std::memory_order_relaxed),
+                        shaders_compiled.load(std::memory_order_relaxed),
+                        pd, total_pipes);
+                    drew_ui = true;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(headless ? 5 : 30));
+        }
+        for (auto &t : workers) {
+            if (t.joinable()) t.join();
+        }
+        if (drew_ui && !p->close_requested) {
+            drawPrecompileProgressFrame(
+                p, "Shader cache ready — launching!", total_shaders + total_pipes, total_shaders + total_pipes,
+                shaders_cached.load(std::memory_order_relaxed),
+                shaders_compiled.load(std::memory_order_relaxed),
+                pipes_ok.load(std::memory_order_relaxed), total_pipes);
+        }
+    }
+    // Always wait for GPU idle after precompile so SDL3's persistent VkPipelineCache
+    // flushes newly compiled driver ISA binaries atomically to disk before gameplay.
+    SDL_WaitForGPUIdle(p->device);
+
+    const double total_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_start).count();
+    std::fprintf(stderr,
+        "[presenter] precompile done in %.1f ms (%u threads, shp=%d): %u shaders (%u cached/skipped, %u compiled), %u/%u pipelines ready\n",
+        total_ms, static_cast<unsigned>(workers.empty() ? 1u : workers.size()),
+        has_shp ? 1 : 0,
+        shaders_done.load(std::memory_order_relaxed),
+        shaders_cached.load(std::memory_order_relaxed),
+        shaders_compiled.load(std::memory_order_relaxed),
+        pipes_ok.load(std::memory_order_relaxed), total_pipes);
 #ifdef __ANDROID__
     __android_log_print(ANDROID_LOG_INFO, "ProjectTenshinPerf",
-                        "Background pipeline prewarm complete: %u pipelines ready", prewarmed);
+        "Precompile done in %.1f ms (%u threads, shp=%d): %u shaders (%u cached/skipped, %u compiled), %u/%u pipelines ready",
+        total_ms, static_cast<unsigned>(workers.empty() ? 1u : workers.size()),
+        has_shp ? 1 : 0,
+        shaders_done.load(std::memory_order_relaxed),
+        shaders_cached.load(std::memory_order_relaxed),
+        shaders_compiled.load(std::memory_order_relaxed),
+        pipes_ok.load(std::memory_order_relaxed), total_pipes);
 #endif
 }
 
@@ -4401,7 +5382,9 @@ SDL_GPUGraphicsPipeline *getOrCreatePipeline(RecompD3dPresenter *presenter,
     pkey.has_fixed_stages = draw.has_fixed_stages && !draw.pixel_shader.enabled;
     pkey.has_tex_transforms = draw.has_tex_transforms && !draw.program_count;
     pkey.primitive = primitive;
-    pkey.cull_mode = draw.cull_mode;
+    pkey.cull_mode = (primitive == SDL_GPU_PRIMITIVETYPE_POINTLIST ||
+                      primitive == SDL_GPU_PRIMITIVETYPE_LINELIST)
+        ? RECOMP_D3D_CULL_NONE : draw.cull_mode;
     pkey.color_format = color_fmt;
     pkey.depth_format = depth_fmt;
     pkey.sample_count = sample_count;
@@ -4409,26 +5392,39 @@ SDL_GPUGraphicsPipeline *getOrCreatePipeline(RecompD3dPresenter *presenter,
     pkey.alpha_to_coverage = sample_count != SDL_GPU_SAMPLECOUNT_1 && draw.depth.alpha_test_enable &&
         !draw.water.enabled;
 
-    pkey.depth_test_enable = draw.depth.depth_test_enable;
-    pkey.depth_write_enable = draw.depth.depth_write_enable;
-    pkey.depth_func = (pkey.depth_test_enable || pkey.depth_write_enable)
-        ? draw.depth.depth_func : RECOMP_D3D_COMPARE_LESS_EQUAL;
-
-    pkey.stencil_enable = draw.depth.stencil_enable;
-    if (pkey.stencil_enable) {
-        pkey.stencil_read_mask = static_cast<uint8_t>(draw.depth.stencil_read_mask);
-        pkey.stencil_write_mask = static_cast<uint8_t>(draw.depth.stencil_write_mask);
-        pkey.stencil_func = draw.depth.stencil_func;
-        pkey.stencil_fail = draw.depth.stencil_fail;
-        pkey.stencil_zfail = draw.depth.stencil_zfail;
-        pkey.stencil_pass = draw.depth.stencil_pass;
-    } else {
+    if (depth_fmt == SDL_GPU_TEXTUREFORMAT_INVALID) {
+        pkey.depth_test_enable = false;
+        pkey.depth_write_enable = false;
+        pkey.depth_func = RECOMP_D3D_COMPARE_LESS_EQUAL;
+        pkey.stencil_enable = false;
         pkey.stencil_read_mask = 0xff;
         pkey.stencil_write_mask = 0xff;
         pkey.stencil_func = RECOMP_D3D_COMPARE_ALWAYS;
         pkey.stencil_fail = RECOMP_D3D_STENCIL_KEEP;
         pkey.stencil_zfail = RECOMP_D3D_STENCIL_KEEP;
         pkey.stencil_pass = RECOMP_D3D_STENCIL_KEEP;
+    } else {
+        pkey.depth_test_enable = draw.depth.depth_test_enable;
+        pkey.depth_write_enable = draw.depth.depth_write_enable;
+        pkey.depth_func = (pkey.depth_test_enable || pkey.depth_write_enable)
+            ? draw.depth.depth_func : RECOMP_D3D_COMPARE_LESS_EQUAL;
+
+        pkey.stencil_enable = draw.depth.stencil_enable;
+        if (pkey.stencil_enable) {
+            pkey.stencil_read_mask = static_cast<uint8_t>(draw.depth.stencil_read_mask);
+            pkey.stencil_write_mask = static_cast<uint8_t>(draw.depth.stencil_write_mask);
+            pkey.stencil_func = draw.depth.stencil_func;
+            pkey.stencil_fail = draw.depth.stencil_fail;
+            pkey.stencil_zfail = draw.depth.stencil_zfail;
+            pkey.stencil_pass = draw.depth.stencil_pass;
+        } else {
+            pkey.stencil_read_mask = 0xff;
+            pkey.stencil_write_mask = 0xff;
+            pkey.stencil_func = RECOMP_D3D_COMPARE_ALWAYS;
+            pkey.stencil_fail = RECOMP_D3D_STENCIL_KEEP;
+            pkey.stencil_zfail = RECOMP_D3D_STENCIL_KEEP;
+            pkey.stencil_pass = RECOMP_D3D_STENCIL_KEEP;
+        }
     }
 
     pkey.blend_enable = draw.blend.blend_enable;
@@ -5054,7 +6050,7 @@ void renderThreadMain(RecompD3dPresenter *p)
                                     SDL_GPUTextureTransferInfo src_info{tbuf, cur_offset, cur_w, cur_h};
                                     SDL_GPUTextureRegion dst_reg{job.upload_dst, lvl, 0, 0, 0, 0, cur_w, cur_h, 1};
                                     SDL_UploadToGPUTexture(cpass, &src_info, &dst_reg, false);
-                                    cur_offset += cur_w * cur_h * 4u;
+                                    cur_offset += cur_w * cur_h * static_cast<uint32_t>(job.upload_bpp);
                                     cur_w = cur_w > 1u ? cur_w / 2u : 1u;
                                     cur_h = cur_h > 1u ? cur_h / 2u : 1u;
                                 }
@@ -5475,8 +6471,12 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
 #endif
 
     SDL_GPUPresentMode present_mode = SDL_GPU_PRESENTMODE_VSYNC;
-    if (preferMailbox(immediate_present_setting) &&
-        SDL_WindowSupportsGPUPresentMode(device, window, SDL_GPU_PRESENTMODE_MAILBOX)) {
+    const char *unpaced_env = std::getenv("RECOMP_UNPACED");
+    if (unpaced_env && std::strcmp(unpaced_env, "1") == 0 &&
+        SDL_WindowSupportsGPUPresentMode(device, window, SDL_GPU_PRESENTMODE_IMMEDIATE)) {
+        present_mode = SDL_GPU_PRESENTMODE_IMMEDIATE;
+    } else if (preferMailbox(immediate_present_setting) &&
+               SDL_WindowSupportsGPUPresentMode(device, window, SDL_GPU_PRESENTMODE_MAILBOX)) {
         present_mode = SDL_GPU_PRESENTMODE_MAILBOX;
     }
     SDL_SetGPUSwapchainParameters(
@@ -5716,10 +6716,11 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
         simple_water ? "simple" : "modern",
         freedreno.freedreno_icd_found ? 1 : 0);
 
-    try {
-        p->precompile_thread = std::thread(precompileBootShaders, p);
-    } catch (const std::system_error &) {
-    }
+    // Precompile all missing shaders (skipping already cached SPIR-V) and warm
+    // Vulkan pipelines in parallel BEFORE starting gameplay so 60 FPS is never
+    // interrupted by mid-stage shader/pipeline compilation stalls.
+    precompileAllBeforeBoot(p, headless);
+
 #ifdef __ANDROID__
     SDL_AddEventWatch(androidLifecycleEventWatch, p);
     try {
@@ -6799,9 +7800,6 @@ RecompD3dPresenterError recomp_d3d_presenter_destroy(
 
     auto *p = *presenter;
     p->precompile_stop = true;
-    if (p->precompile_thread.joinable()) {
-        p->precompile_thread.join();
-    }
     flushSegment(p);
 #ifdef __ANDROID__
     SDL_RemoveEventWatch(androidLifecycleEventWatch, p);
@@ -6856,6 +7854,14 @@ RecompD3dPresenterError recomp_d3d_presenter_destroy(
         if (pair.second.fragment_shader) SDL_ReleaseGPUShader(p->device, pair.second.fragment_shader);
     }
     p->shader_cache.clear();
+    for (auto &pair : p->vs_cache) {
+        if (pair.second) SDL_ReleaseGPUShader(p->device, pair.second);
+    }
+    p->vs_cache.clear();
+    for (auto &pair : p->fs_cache) {
+        if (pair.second) SDL_ReleaseGPUShader(p->device, pair.second);
+    }
+    p->fs_cache.clear();
 
     // Release dynamic ring buffers
     if (p->draw_vertex_buffer) SDL_ReleaseGPUBuffer(p->device, p->draw_vertex_buffer);

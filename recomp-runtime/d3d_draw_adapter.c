@@ -3710,11 +3710,20 @@ static void submit_doa3_draw(uint32_t primitive, uint32_t count,
     attach_texture(stage, draw);
     attach_frame_buffer_texture(device, draw);
 #ifdef RECOMP_PDO_USA_BINDINGS
-    for (uint32_t st = 1u; st < 4u; ++st) {
-        attach_extra_texture(st, &draw->extra_textures[st - 1u]);
-    }
     attach_pdo_pixel_shader(device, draw);
     attach_pdo_fixed_stages_and_uv(device, layout.pretransformed, draw);
+    if (draw->pixel_shader.enabled) {
+        for (uint32_t st = 1u; st < 4u; ++st) {
+            if (((draw->pixel_shader.texture_modes >> (st * 5u)) & 0x1fu) != 0u) {
+                attach_extra_texture(st, &draw->extra_textures[st - 1u]);
+            }
+        }
+    } else if (draw->has_fixed_stages && draw->fixed_stages[0].color_op > 1u) {
+        for (uint32_t st = 1u; st < 4u; ++st) {
+            if (draw->fixed_stages[st].color_op <= 1u) break;
+            attach_extra_texture(st, &draw->extra_textures[st - 1u]);
+        }
+    }
 #endif
     attach_doa3_lighting(device, &layout, draw);
 #ifndef RECOMP_PDO_USA_BINDINGS

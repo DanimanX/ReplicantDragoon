@@ -976,6 +976,24 @@ bool recomp_d3d_vertex_program_uses_back_color(
     return false;
 }
 
+bool recomp_d3d_vertex_program_writes_point_size(
+    const uint32_t (*tokens)[4], uint32_t count)
+{
+    if (!tokens || !count || count > 136u) return false;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t a = tokens[i][1];
+        const uint32_t c = tokens[i][3];
+        const uint32_t mac = (a >> 21u) & 15u;
+        const uint32_t ilu = (a >> 25u) & 7u;
+        const uint32_t om = (c >> 12u) & 15u;
+        const uint32_t out = (c >> 3u) & 255u;
+        const bool out_from_ilu = (c & 4u) != 0u;
+        const bool out_active = om && (out_from_ilu ? (ilu != 0u) : (mac != 0u && mac != 13u));
+        if (out_active && out == 6u) return true;
+    }
+    return false;
+}
+
 uint64_t recomp_d3d_program_attrs_hash(const RecompD3dProgramAttr attrs[16])
 {
     uint64_t h = 0xcbf29ce484222325ull;

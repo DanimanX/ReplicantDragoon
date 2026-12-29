@@ -76,6 +76,15 @@ if [ ! -f "$SDL3_SRC/CMakeLists.txt" ]; then
   tar -xzf "$TAR" -C "$BDIR"
 fi
 
+# Apply persistent Vulkan VkPipelineCache patch to SDL3 (eliminates Adreno ISA recompile stalls)
+SDL3_VK_PATCH="$HERE/patches/sdl3_vk_pipeline_cache.patch"
+if [ -f "$SDL3_VK_PATCH" ] && [ -f "$SDL3_SRC/src/gpu/vulkan/SDL_gpu_vulkan.c" ]; then
+  if ! grep -q "VULKAN_INTERNAL_SavePipelineCache" "$SDL3_SRC/src/gpu/vulkan/SDL_gpu_vulkan.c"; then
+    echo "[1b/4] Applying persistent VkPipelineCache patch to SDL3..."
+    patch -p1 -d "$SDL3_SRC" < "$SDL3_VK_PATCH"
+  fi
+fi
+
 # Fetch & verify pinned Dear ImGui 1.91.9 source
 IMGUI_SRC="${TENSHIN_IMGUI_SRC:-$ROOT/extern/imgui}"
 if [ ! -f "$IMGUI_SRC/imgui.cpp" ]; then

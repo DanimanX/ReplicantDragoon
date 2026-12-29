@@ -491,6 +491,12 @@ int main(int argc, char **argv) {
 #endif
         return 1;
     }
+    {
+        const std::string resolved_disc_dir = std::filesystem::path(xbe).parent_path().string();
+        if (!resolved_disc_dir.empty()) {
+            setenv("RECOMP_DISC_DIR", resolved_disc_dir.c_str(), 1);
+        }
+    }
 #ifdef __ANDROID__
     __android_log_print(ANDROID_LOG_INFO, "ProjectTenshin", "Launching runner with xbe=%s", xbe.c_str());
     // Pre-create the Vulkan SDL_Window right here on the real SDLThread OS stack

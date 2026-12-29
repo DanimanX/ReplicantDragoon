@@ -38,6 +38,9 @@ bool recomp_d3d_vertex_program_glsl_source_ex(
 bool recomp_d3d_vertex_program_uses_back_color(
     const uint32_t (*tokens)[4], uint32_t count);
 
+bool recomp_d3d_vertex_program_writes_point_size(
+    const uint32_t (*tokens)[4], uint32_t count);
+
 /* Structural hashes for shader/pipeline caching (excluding dynamic constants). */
 uint64_t recomp_d3d_program_attrs_hash(const RecompD3dProgramAttr attrs[16]);
 uint64_t recomp_d3d_pixel_shader_hash(const RecompD3dPixelShader &ps);

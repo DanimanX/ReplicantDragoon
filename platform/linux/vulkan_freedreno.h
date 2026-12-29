@@ -12,6 +12,7 @@
 //    - A8_UNORM fallback expansion when VK_KHR_maintenance5 is absent
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -123,8 +124,9 @@ inline bool spirv_cache_save_to_dir(
 
     const uint64_t key = spirv_cache_key(glsl_source, stage);
     const auto final_path = spirv_cache_file_path(cache_dir, key, stage);
+    static std::atomic<uint64_t> tmp_seq{0u};
     auto tmp_path = final_path;
-    tmp_path += ".tmp";
+    tmp_path += ".tmp." + std::to_string(tmp_seq.fetch_add(1u, std::memory_order_relaxed));
 
     SpirvCacheHeader hdr{};
     hdr.magic = kSpirvCacheMagic;

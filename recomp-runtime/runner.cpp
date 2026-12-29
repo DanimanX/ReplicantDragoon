@@ -988,6 +988,11 @@ std::vector<AnalogPulse> inputAnalogPulses;
         }
         static std::string disc_root = parent.string();
         recomp_disc_root_path = disc_root.c_str();
+#ifdef _WIN32
+        _putenv_s("RECOMP_DISC_DIR", disc_root.c_str());
+#else
+        setenv("RECOMP_DISC_DIR", disc_root.c_str(), 1);
+#endif
     }
 
 #ifdef RECOMP_FULL_PROGRAM
