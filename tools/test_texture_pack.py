@@ -11,8 +11,14 @@ import tempfile
 import time
 import unittest
 
-import numpy as np
-from PIL import Image
+try:
+    import numpy as np
+    from PIL import Image
+    _HAS_IMAGING = True
+except ImportError:  # pragma: no cover
+    np = None  # type: ignore[assignment]
+    Image = None  # type: ignore[assignment]
+    _HAS_IMAGING = False
 
 import build_texture_pack as btp
 
@@ -91,6 +97,7 @@ class TestImageProcessingAndTiers(unittest.TestCase):
         self.assertEqual(btp.compute_target_size(512, 512, "4k"), (4096, 4096))
         self.assertEqual(btp.compute_target_size(1024, 1024, "4k"), (4096, 4096))
 
+    @unittest.skipUnless(_HAS_IMAGING, "Pillow and numpy required for image processing tests")
     def test_alpha_bleed_eliminates_dark_halo_fringes(self):
         # 32x32 sprite: pure bright red opaque center (alpha=255), pure black transparent outer (alpha=0)
         arr = np.zeros((32, 32, 4), dtype=np.uint8)
@@ -109,6 +116,7 @@ class TestImageProcessingAndTiers(unittest.TestCase):
         self.assertGreater(float(np.min(edge_rgb[:, 0])), 230.0)
         self.assertLess(float(np.max(edge_rgb[:, 2])), 40.0)
 
+    @unittest.skipUnless(_HAS_IMAGING, "Pillow and numpy required for image processing tests")
     def test_png_pack_all_tiers_and_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -163,6 +171,7 @@ class TestImageProcessingAndTiers(unittest.TestCase):
                 self.assertEqual(manifest["textures"][0]["file"], f"{stem}.png")
 
 
+@unittest.skipUnless(_HAS_IMAGING, "Pillow and numpy required for binary format pack tests")
 class TestBinaryFormatsAndIncremental(unittest.TestCase):
     def test_ptex_header_and_mip_chain_match_cpp(self):
         with tempfile.TemporaryDirectory() as tmp:

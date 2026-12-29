@@ -28,9 +28,22 @@ import sys
 import tempfile
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-import numpy as np
-from PIL import Image
-from scipy import ndimage
+try:
+    import numpy as np  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    np = None  # type: ignore[assignment]
+
+try:
+    from PIL import Image  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    Image = None  # type: ignore[assignment]
+
+try:
+    from scipy import ndimage  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    ndimage = None  # type: ignore[assignment]
+
+HAS_IMAGING_DEPS: bool = (np is not None) and (Image is not None)
 
 # Xbox NV2A / D3D8 format bytes matching recomp-runtime/d3d_texture_model.h
 FMT_A8R8G8B8 = 0x06
