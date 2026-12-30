@@ -320,7 +320,7 @@ class DiscTextureEntry:
             arr = unswizzle_bgra8_to_rgba8(self.mip0_bytes, self.width, self.height)
         else:
             raise ValueError(f"Unsupported format byte {self.format_byte:#x}")
-        return Image.fromarray(arr, mode="RGBA")
+        return Image.fromarray(arr)
 
 
 def parse_txrb_file(path: Path) -> List[DiscTextureEntry]:
@@ -415,6 +415,64 @@ def parse_txrb_file(path: Path) -> List[DiscTextureEntry]:
 # High-Quality Image Processing Pipeline
 # ---------------------------------------------------------------------------
 
+def _nearest_opaque_indices_numpy(transparent: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy Jump Flooding Algorithm (JFA+1) fallback for EDT nearest indices."""
+    h, w = transparent.shape
+    ys, xs = np.indices((h, w), dtype=np.int32)
+    best_y = np.where(transparent, -1, ys)
+    best_x = np.where(transparent, -1, xs)
+    best_d2 = np.where(transparent, np.int64(1 << 60), np.int64(0))
+
+    max_dim = max(h, w)
+    step = 1
+    while step < max_dim:
+        step <<= 1
+    steps: List[int] = []
+    s = step >> 1
+    while s >= 1:
+        steps.append(s)
+        s >>= 1
+    steps.append(1)
+
+    offsets = (
+        (-1, -1), (-1, 0), (-1, 1),
+        (0, -1),           (0, 1),
+        (1, -1),  (1, 0),  (1, 1),
+    )
+    for k in steps:
+        for dy, dx in offsets:
+            oy = dy * k
+            ox = dx * k
+            dst_y0 = max(0, -oy)
+            dst_y1 = min(h, h - oy)
+            dst_x0 = max(0, -ox)
+            dst_x1 = min(w, w - ox)
+            if dst_y0 >= dst_y1 or dst_x0 >= dst_x1:
+                continue
+            src_y0 = dst_y0 + oy
+            src_y1 = dst_y1 + oy
+            src_x0 = dst_x0 + ox
+            src_x1 = dst_x1 + ox
+
+            cand_y = best_y[src_y0:src_y1, src_x0:src_x1]
+            valid = cand_y >= 0
+            if not np.any(valid):
+                continue
+            cand_x = best_x[src_y0:src_y1, src_x0:src_x1]
+            dy_arr = (cand_y - ys[dst_y0:dst_y1, dst_x0:dst_x1]).astype(np.int64)
+            dx_arr = (cand_x - xs[dst_y0:dst_y1, dst_x0:dst_x1]).astype(np.int64)
+            cand_d2 = dy_arr * dy_arr + dx_arr * dx_arr
+
+            cur_d2 = best_d2[dst_y0:dst_y1, dst_x0:dst_x1]
+            better = valid & (cand_d2 < cur_d2)
+            if np.any(better):
+                cur_d2[better] = cand_d2[better]
+                best_y[dst_y0:dst_y1, dst_x0:dst_x1][better] = cand_y[better]
+                best_x[dst_y0:dst_y1, dst_x0:dst_x1][better] = cand_x[better]
+
+    return best_y, best_x
+
+
 def alpha_bleed_inpaint(rgba: np.ndarray) -> np.ndarray:
     """Inpaint RGB channels where alpha == 0 from nearest visible pixel via EDT.
 
@@ -429,13 +487,18 @@ def alpha_bleed_inpaint(rgba: np.ndarray) -> np.ndarray:
     if not np.any(transparent) or np.all(transparent):
         return rgba
 
-    indices = ndimage.distance_transform_edt(
-        transparent, return_distances=False, return_indices=True
-    )
+    if ndimage is not None:
+        indices = ndimage.distance_transform_edt(
+            transparent, return_distances=False, return_indices=True
+        )
+        src_y, src_x = indices[0], indices[1]
+    else:
+        src_y, src_x = _nearest_opaque_indices_numpy(transparent)
+
     out = rgba.copy()
-    out[transparent, 0] = rgba[indices[0][transparent], indices[1][transparent], 0]
-    out[transparent, 1] = rgba[indices[0][transparent], indices[1][transparent], 1]
-    out[transparent, 2] = rgba[indices[0][transparent], indices[1][transparent], 2]
+    out[transparent, 0] = rgba[src_y[transparent], src_x[transparent], 0]
+    out[transparent, 1] = rgba[src_y[transparent], src_x[transparent], 1]
+    out[transparent, 2] = rgba[src_y[transparent], src_x[transparent], 2]
     return out
 
 
@@ -500,23 +563,65 @@ def dxt_deblock_rgb(rgba: np.ndarray, format_byte: Optional[int] = None) -> np.n
     return out
 
 
+def _sobel_xy_numpy(y: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy Sobel gradients matching ``scipy.ndimage.sobel(..., mode='nearest')``."""
+    p = np.pad(y, 1, mode="edge")
+    gx = (
+        (p[:-2, 2:] + 2.0 * p[1:-1, 2:] + p[2:, 2:])
+        - (p[:-2, :-2] + 2.0 * p[1:-1, :-2] + p[2:, :-2])
+    )
+    gy = (
+        (p[2:, :-2] + 2.0 * p[2:, 1:-1] + p[2:, 2:])
+        - (p[:-2, :-2] + 2.0 * p[:-2, 1:-1] + p[:-2, 2:])
+    )
+    return gx, gy
+
+
+def _gaussian_filter_numpy(y: np.ndarray, sigma: float) -> np.ndarray:
+    """Pure-NumPy separable 2D Gaussian blur matching ``scipy.ndimage.gaussian_filter``."""
+    radius = max(1, int(4.0 * sigma + 0.5))
+    offs = np.arange(-radius, radius + 1, dtype=np.float32)
+    kernel = np.exp(-0.5 * (offs / np.float32(sigma)) ** 2)
+    kernel /= kernel.sum()
+
+    h, w = y.shape
+    px = np.pad(y, ((0, 0), (radius, radius)), mode="edge")
+    tmp = np.zeros_like(y, dtype=np.float32)
+    for idx, weight in enumerate(kernel):
+        tmp += weight * px[:, idx : idx + w]
+
+    py = np.pad(tmp, ((radius, radius), (0, 0)), mode="edge")
+    out = np.zeros_like(y, dtype=np.float32)
+    for idx, weight in enumerate(kernel):
+        out += weight * py[idx : idx + h, :]
+    return out
+
+
 def _enhance_detail_2x(rgb_u8: np.ndarray) -> np.ndarray:
     """Edge-preserving detail restoration + subtle local micro-contrast on RGB."""
     rgb = rgb_u8.astype(np.float32)
     y = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
 
     # Gradient magnitude to protect smooth gradients from noise amplification
-    gx = ndimage.sobel(y, axis=1, mode="nearest") / 4.0
-    gy = ndimage.sobel(y, axis=0, mode="nearest") / 4.0
+    if ndimage is not None:
+        gx = ndimage.sobel(y, axis=1, mode="nearest") / 4.0
+        gy = ndimage.sobel(y, axis=0, mode="nearest") / 4.0
+        y_blur_fine = ndimage.gaussian_filter(y, sigma=0.85, mode="nearest")
+        y_blur_med = ndimage.gaussian_filter(y, sigma=2.2, mode="nearest")
+    else:
+        gx, gy = _sobel_xy_numpy(y)
+        gx /= 4.0
+        gy /= 4.0
+        y_blur_fine = _gaussian_filter_numpy(y, sigma=0.85)
+        y_blur_med = _gaussian_filter_numpy(y, sigma=2.2)
+
     grad = np.hypot(gx, gy)
     edge_weight = np.clip(grad / 24.0, 0.15, 1.0)
 
     # High-frequency detail (unsharp mask) clamped to prevent ringing halos
-    y_blur_fine = ndimage.gaussian_filter(y, sigma=0.85, mode="nearest")
     detail_fine = np.clip((y - y_blur_fine) * 0.42 * edge_weight, -18.0, 18.0)
 
     # Subtle local micro-contrast
-    y_blur_med = ndimage.gaussian_filter(y, sigma=2.2, mode="nearest")
     detail_micro = np.clip((y - y_blur_med) * 0.10, -8.0, 8.0)
 
     delta = (detail_fine + detail_micro)[:, :, None]
@@ -529,7 +634,7 @@ def _upscale_alpha_clean(
 ) -> np.ndarray:
     if np.all(alpha_src == 255):
         return np.full((target_h, target_w), 255, dtype=np.uint8)
-    a_img = Image.fromarray(alpha_src, mode="L").resize(
+    a_img = Image.fromarray(alpha_src).resize(
         (target_w, target_h), Image.Resampling.LANCZOS
     )
     a_arr = np.asarray(a_img, dtype=np.float32)
@@ -557,7 +662,7 @@ def _progressive_hq_upscale(
 ) -> Image.Image:
     h, w = rgba.shape[:2]
     if target_w == w and target_h == h:
-        return Image.fromarray(rgba, mode="RGBA")
+        return Image.fromarray(rgba)
 
     rgb_cur = rgba[:, :, :3]
     cur_w, cur_h = w, h
@@ -567,7 +672,7 @@ def _progressive_hq_upscale(
         nxt_w = cur_w * 2
         nxt_h = cur_h * 2
         rgb_up = np.asarray(
-            Image.fromarray(rgb_cur, mode="RGB").resize((nxt_w, nxt_h), Image.Resampling.LANCZOS),
+            Image.fromarray(rgb_cur).resize((nxt_w, nxt_h), Image.Resampling.LANCZOS),
             dtype=np.uint8,
         )
         rgb_cur = _enhance_detail_2x(rgb_up)
@@ -575,7 +680,7 @@ def _progressive_hq_upscale(
 
     if cur_w != target_w or cur_h != target_h:
         rgb_cur = np.asarray(
-            Image.fromarray(rgb_cur, mode="RGB").resize(
+            Image.fromarray(rgb_cur).resize(
                 (target_w, target_h), Image.Resampling.LANCZOS
             ),
             dtype=np.uint8,
@@ -583,7 +688,7 @@ def _progressive_hq_upscale(
 
     alpha_up = _upscale_alpha_clean(rgba[:, :, 3], target_w, target_h, hard_alpha)
     out = np.dstack([rgb_cur, alpha_up])
-    return Image.fromarray(out, mode="RGBA")
+    return Image.fromarray(out)
 
 
 def _realesrgan_upscale(
@@ -596,13 +701,13 @@ def _realesrgan_upscale(
 ) -> Image.Image:
     h, w = rgba.shape[:2]
     if target_w == w and target_h == h:
-        return Image.fromarray(rgba, mode="RGBA")
+        return Image.fromarray(rgba)
 
     with tempfile.TemporaryDirectory(prefix="realesrgan_") as td:
         td_path = Path(td)
         in_png = td_path / "in.png"
         out_png = td_path / "out.png"
-        Image.fromarray(rgba[:, :, :3], mode="RGB").save(in_png)
+        Image.fromarray(rgba[:, :, :3]).save(in_png)
 
         scale_arg = 4 if max(target_w / max(1, w), target_h / max(1, h)) > 2.0 else 2
         cmd = [
@@ -627,7 +732,7 @@ def _realesrgan_upscale(
             rgb_arr = np.asarray(sr_rgb, dtype=np.uint8)
 
     alpha_up = _upscale_alpha_clean(rgba[:, :, 3], target_w, target_h, hard_alpha)
-    return Image.fromarray(np.dstack([rgb_arr, alpha_up]), mode="RGBA")
+    return Image.fromarray(np.dstack([rgb_arr, alpha_up]))
 
 
 def _torch_upscale(
@@ -648,13 +753,13 @@ def _torch_upscale(
     rgb_arr = (out_t.permute(1, 2, 0).cpu().numpy() * 255.0 + 0.5).astype(np.uint8)
     if rgb_arr.shape[1] != target_w or rgb_arr.shape[0] != target_h:
         rgb_arr = np.asarray(
-            Image.fromarray(rgb_arr, mode="RGB").resize(
+            Image.fromarray(rgb_arr).resize(
                 (target_w, target_h), Image.Resampling.LANCZOS
             ),
             dtype=np.uint8,
         )
     alpha_up = _upscale_alpha_clean(rgba[:, :, 3], target_w, target_h, hard_alpha)
-    return Image.fromarray(np.dstack([rgb_arr, alpha_up]), mode="RGBA")
+    return Image.fromarray(np.dstack([rgb_arr, alpha_up]))
 
 
 def resolve_upscaler(
@@ -705,11 +810,11 @@ def process_texture_image(
 
     # 3. Upscale
     if upscaler == "lanczos":
-        rgb_up = Image.fromarray(rgba[:, :, :3], mode="RGB").resize(
+        rgb_up = Image.fromarray(rgba[:, :, :3]).resize(
             (target_w, target_h), Image.Resampling.LANCZOS
         )
         alpha_up = _upscale_alpha_clean(rgba[:, :, 3], target_w, target_h, hard_alpha=False)
-        return Image.fromarray(np.dstack([np.asarray(rgb_up, dtype=np.uint8), alpha_up]), mode="RGBA")
+        return Image.fromarray(np.dstack([np.asarray(rgb_up, dtype=np.uint8), alpha_up]))
     if upscaler == "realesrgan":
         assert realesrgan_bin is not None
         return _realesrgan_upscale(
@@ -733,8 +838,8 @@ def generate_bgra8_mip_chain(rgba_img: Image.Image) -> Tuple[int, int, int, byte
 
     # Alpha-bleed mip0 RGB before downsampling mips so mipmaps don't darken edges
     mip0_rgba = alpha_bleed_inpaint(np.asarray(rgba_img.convert("RGBA"), dtype=np.uint8))
-    rgb_base = Image.fromarray(mip0_rgba[:, :, :3], mode="RGB")
-    a_base = Image.fromarray(mip0_rgba[:, :, 3], mode="L")
+    rgb_base = Image.fromarray(mip0_rgba[:, :, :3])
+    a_base = Image.fromarray(mip0_rgba[:, :, 3])
     has_alpha = bool(np.any(mip0_rgba[:, :, 3] < 255))
 
     chunks: List[bytes] = []

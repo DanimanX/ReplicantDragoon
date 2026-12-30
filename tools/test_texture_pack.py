@@ -102,7 +102,7 @@ class TestImageProcessingAndTiers(unittest.TestCase):
         # 32x32 sprite: pure bright red opaque center (alpha=255), pure black transparent outer (alpha=0)
         arr = np.zeros((32, 32, 4), dtype=np.uint8)
         arr[8:24, 8:24] = [255, 40, 20, 255]
-        src = Image.fromarray(arr, mode="RGBA")
+        src = Image.fromarray(arr)
 
         upscaled = btp.process_texture_image(src, 128, 128, upscaler="hq", format_byte=btp.FMT_DXT5)
         out = np.asarray(upscaled, dtype=np.uint8)
@@ -132,7 +132,7 @@ class TestImageProcessingAndTiers(unittest.TestCase):
             arr[:, :, 2] = 180
             arr[:, :, 3] = np.where((xx >= 4) & (xx < 28) & (yy >= 4) & (yy < 28), 220, 0).astype(np.uint8)
             stem = "0f_32x32_a1b2c3d4e5f60718"
-            Image.fromarray(arr, mode="RGBA").save(dump_dir / f"{stem}.png")
+            Image.fromarray(arr).save(dump_dir / f"{stem}.png")
 
             summary = btp.build_texture_packs(
                 output_dir=out_dir,
